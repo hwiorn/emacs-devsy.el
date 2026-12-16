@@ -849,6 +849,26 @@ Returns non-nil if dirty state was explicitly approved."
                     (devsy-workspace-id workspace)))
       t)))
 
+(defun devsy-ui--resolve-git-behind (workspace strategy)
+  "When STRATEGY is `git-sync', check if WORKSPACE is behind upstream.
+Prompts the user to choose `abort', `rebase', or `branch' if behind > 0."
+  (if (not (eq strategy 'git-sync))
+      'abort
+    (let* ((div (devsy-backend-workspace-git-divergence workspace))
+           (behind (or (plist-get div :behind) 0))
+           (ahead (or (plist-get div :ahead) 0)))
+      (if (<= behind 0)
+          'abort
+        (let ((choice
+               (intern
+                (completing-read
+                 (format "Upstream is ahead of `%s' by %d commit(s) (local ahead %d). Action: "
+                         (devsy-workspace-id workspace) behind ahead)
+                 '("abort" "rebase" "branch") nil t nil nil "abort"))))
+          (when (eq choice 'abort)
+            (user-error "Aborted git-sync because upstream is ahead by %d commit(s)" behind))
+          choice)))))
+
 (defun devsy-ui--migrate-execute ()
   "Execute A -> B workspace migration with sync and confirmed cleanup."
   (interactive)
@@ -864,7 +884,8 @@ Returns non-nil if dirty state was explicitly approved."
          (strategy (intern (or (transient-arg-value "--strategy=" args) "auto")))
          (remove-vols (member "--remove-volumes" args))
          (clean-snap (member "--cleanup-snapshot" args))
-         (allow-dirty (devsy-ui--confirm-git-sync-clean ws strategy)))
+         (allow-dirty (devsy-ui--confirm-git-sync-clean ws strategy))
+         (on-behind (devsy-ui--resolve-git-behind ws strategy)))
     (when (string-empty-p target)
       (user-error "Target provider cannot be empty"))
     ;; Step 1: Migrate while keeping source intact until user confirms cleanup
@@ -872,7 +893,8 @@ Returns non-nil if dirty state was explicitly approved."
                  ws target
                  :strategy strategy
                  :source-action 'keep
-                 :allow-dirty allow-dirty))
+                 :allow-dirty allow-dirty
+                 :on-behind on-behind))
            (snap-id (plist-get res :snapshot-id))
            (used (plist-get res :strategy)))
       (message "Migrated `%s' -> `%s' via %s" (devsy-workspace-id ws) target used)
@@ -923,12 +945,14 @@ Returns non-nil if dirty state was explicitly approved."
          (strategy (intern (or (transient-arg-value "--strategy=" args) "auto")))
          (clean-snap (member "--cleanup-snapshot" args))
          (allow-dirty (devsy-ui--confirm-git-sync-clean ws strategy))
+         (on-behind (devsy-ui--resolve-git-behind ws strategy))
          (res (devsy-backend-copy-workspace
                ws new-id
                :target-provider target-prov
                :strategy strategy
                :cleanup-snapshot clean-snap
-               :allow-dirty allow-dirty)))
+               :allow-dirty allow-dirty
+               :on-behind on-behind)))
     (when (derived-mode-p 'devsy-mode) (devsy-ui-refresh))
     (message "Copied `%s' -> `%s' on `%s' via %s (source kept intact)"
              src-id (plist-get res :target-id) target-prov (plist-get res :strategy))))

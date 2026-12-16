@@ -120,10 +120,12 @@ Asks explicit confirmation before removing the old workspace and residuals."
                                             '("auto" "snapshot" "git-sync" "recreate")
                                             nil t nil nil "auto")))
          (allow-dirty (devsy-ui--confirm-git-sync-clean ws strategy))
+         (on-behind (devsy-ui--resolve-git-behind ws strategy))
          (res (devsy-backend-migrate-workspace ws target
                                                :strategy strategy
                                                :source-action 'keep
-                                               :allow-dirty allow-dirty))
+                                               :allow-dirty allow-dirty
+                                               :on-behind on-behind))
          (snap-id (plist-get res :snapshot-id)))
     (message "Migrated `%s' -> `%s' via %s"
              (devsy-workspace-id ws) target (plist-get res :strategy))
@@ -150,10 +152,12 @@ Asks explicit confirmation before removing the old workspace and residuals."
                                             '("auto" "snapshot" "git-sync" "recreate")
                                             nil t nil nil "auto")))
          (allow-dirty (devsy-ui--confirm-git-sync-clean ws strategy))
+         (on-behind (devsy-ui--resolve-git-behind ws strategy))
          (res (devsy-backend-copy-workspace ws new-id
                                             :target-provider target
                                             :strategy strategy
-                                            :allow-dirty allow-dirty)))
+                                            :allow-dirty allow-dirty
+                                            :on-behind on-behind)))
     (message "Copied `%s' -> `%s' on `%s' via %s (source kept intact)"
              src-id (plist-get res :target-id)
              (if (string-empty-p target) src-prov target)

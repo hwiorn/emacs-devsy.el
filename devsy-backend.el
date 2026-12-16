@@ -708,12 +708,29 @@ the temporary migration snapshot.  Clears TRAMP connection caches."
     (when (and trimmed (not (string-empty-p trimmed)))
       trimmed)))
 
+(defun devsy-backend-workspace-git-divergence (workspace)
+  "Check WORKSPACE divergence against its git upstream.
+Returns plist `(:ahead N :behind M)' or nil when no upstream is set."
+  (let* ((bk (devsy-workspace-backend workspace))
+         (ws-id (devsy-workspace-id workspace))
+         (folder (devsy-workspace-folder workspace))
+         (dir (if (and folder (not (string-empty-p folder))) folder "/workspaces"))
+         (cmd (format "cd %s && git fetch -q && git rev-list --left-right --count HEAD...@{u}"
+                      (shell-quote-argument dir)))
+         (out (devsy-backend-run-sync
+               bk (devsy-backend-build-args bk 'workspace-exec ws-id (list "sh" "-c" cmd)) t))
+         (trimmed (and (stringp out) (string-trim out))))
+    (when (and trimmed (string-match "\\`\\([0-9]+\\)[ \t]+\\([0-9]+\\)\\'" trimmed))
+      (list :ahead (string-to-number (match-string 1 trimmed))
+            :behind (string-to-number (match-string 2 trimmed))))))
+
 (cl-defun devsy-backend-migrate-workspace (workspace target-provider
                                                      &key (strategy 'auto)
                                                      (source-action 'stop)
                                                      (remove-volumes nil)
                                                      (cleanup-snapshot nil)
                                                      (allow-dirty nil)
+                                                     (on-behind 'abort)
                                                      new-id)
   "Migrate WORKSPACE from its current provider to TARGET-PROVIDER (A -> B).
 STRATEGY can be:
@@ -745,24 +762,46 @@ Returns a plist `(:target-id ID :snapshot-id SNAP :strategy USED)'."
         (when-let* ((dirty (devsy-backend-workspace-dirty-status workspace)))
           (user-error "Aborted git-sync: workspace `%s' has uncommitted changes:\n%s\nCommit first, use `snapshot' strategy, or explicitly confirm to continue"
                       ws-id dirty)))
-      (let ((push-cmd (format "cd %s && git push"
-                              (shell-quote-argument
-                               (if (and folder (not (string-empty-p folder)))
-                                   folder "/workspaces")))))
+      (let* ((dir (shell-quote-argument
+                   (if (and folder (not (string-empty-p folder)))
+                       folder "/workspaces")))
+             (div (devsy-backend-workspace-git-divergence workspace))
+             (behind (or (plist-get div :behind) 0))
+             (ahead (or (plist-get div :ahead) 0))
+             (temp-branch nil))
+        (when (> behind 0)
+          (pcase on-behind
+            ('abort
+             (user-error "Aborted git-sync: `%s' is behind upstream by %d commit(s) (ahead %d). Rebase, push to a temp branch, or use `snapshot'"
+                         ws-id behind ahead))
+            ('rebase
+             (let ((rebase-cmd (format "cd %s && (git pull --rebase || (git rebase --abort; exit 1))" dir)))
+               (devsy-backend-run-sync
+                bk (devsy-backend-build-args bk 'workspace-exec ws-id (list "sh" "-c" rebase-cmd)))))
+            ('branch
+             (setq temp-branch (format "migrate/%s-%s" ws-id (format-time-string "%Y%m%d-%H%M%S"))))
+            (_ (user-error "Unknown :on-behind policy: %S" on-behind))))
+        (let ((push-cmd (if temp-branch
+                            (format "cd %s && git push origin HEAD:refs/heads/%s"
+                                    dir (shell-quote-argument temp-branch))
+                          (format "cd %s && git push" dir))))
+          (devsy-backend-run-sync
+           bk (devsy-backend-build-args bk 'workspace-exec ws-id (list "sh" "-c" push-cmd))))
         (devsy-backend-run-sync
-         bk (devsy-backend-build-args bk 'workspace-exec ws-id (list "sh" "-c" push-cmd))))
-      (devsy-backend-run-sync
-       bk (devsy-backend-build-args
-           bk 'workspace-up source
-           (list :provider target-provider :ide "none" :id target-id)))
-      (let ((pull-cmd (format "cd %s && git pull --rebase"
-                              (shell-quote-argument
-                               (if (and folder (not (string-empty-p folder)))
-                                   folder "/workspaces")))))
-        (devsy-backend-run-sync
-         bk (devsy-backend-build-args bk 'workspace-exec target-id (list "sh" "-c" pull-cmd)) t))
-      (setq migrated t
-            used-strategy 'git-sync))
+         bk (devsy-backend-build-args
+             bk 'workspace-up source
+             (list :provider target-provider :ide "none" :id target-id)))
+        (let ((pull-cmd (if temp-branch
+                            (format "cd %s && git fetch origin %s && git checkout -B %s origin/%s"
+                                    dir
+                                    (shell-quote-argument temp-branch)
+                                    (shell-quote-argument temp-branch)
+                                    (shell-quote-argument temp-branch))
+                          (format "cd %s && git pull --rebase" dir))))
+          (devsy-backend-run-sync
+           bk (devsy-backend-build-args bk 'workspace-exec target-id (list "sh" "-c" pull-cmd)) t))
+        (setq migrated t
+              used-strategy (if temp-branch 'git-sync-branch 'git-sync))))
      ;; 2. Snapshot transfer workflow (devsy)
      (use-snapshot
       (let* ((snap-out (devsy-backend-run-sync
@@ -815,14 +854,16 @@ Returns a plist `(:target-id ID :snapshot-id SNAP :strategy USED)'."
                                                   &key target-provider
                                                   (strategy 'auto)
                                                   (cleanup-snapshot nil)
-                                                  (allow-dirty nil))
+                                                  (allow-dirty nil)
+                                                  (on-behind 'abort))
   "Copy WORKSPACE into a new workspace NEW-ID without modifying the source.
 TARGET-PROVIDER defaults to WORKSPACE's current provider (enabling
 same-server cloning as well as cross-provider copying).
 STRATEGY supports `auto', `snapshot', `git-sync', and `recreate'.
 When CLEANUP-SNAPSHOT is non-nil, delete any temporary snapshot after
 restore.  When ALLOW-DIRTY is nil, `git-sync' aborts on uncommitted
-changes.  The source workspace is always kept intact."
+changes.  ON-BEHIND controls upstream divergence (`abort', `rebase', or
+`branch').  The source workspace is always kept intact."
   (let ((dest-provider (or (and target-provider (not (string-empty-p target-provider))
                                 target-provider)
                            (devsy-workspace-provider workspace))))
@@ -836,6 +877,7 @@ changes.  The source workspace is always kept intact."
      :source-action 'keep
      :cleanup-snapshot cleanup-snapshot
      :allow-dirty allow-dirty
+     :on-behind on-behind
      :new-id new-id)))
 
 (provide 'devsy-backend)

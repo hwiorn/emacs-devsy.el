@@ -434,5 +434,64 @@
          :type 'user-error)
         (should-not push-called)))))
 
+(ert-deftest devsy-test-git-sync-behind-upstream-abort-rebase-branch ()
+  "Verify `git-sync' handles behind-upstream via abort, rebase, or temp branch."
+  (let ((ws (make-devsy-workspace :id "api-server"
+                                  :backend 'devsy
+                                  :provider "ssh-prod-a"
+                                  :source "https://github.com/hwiorn/api"
+                                  :folder "/workspaces/api")))
+    ;; 1. Default `abort' stops before push when behind > 0
+    (let ((push-called nil))
+      (cl-letf (((symbol-function 'devsy-backend-run-sync)
+                 (lambda (_backend args &optional _allow _timeout)
+                   (cond
+                    ((cl-some (lambda (a) (string-match-p "git status" a)) args) "")
+                    ((cl-some (lambda (a) (string-match-p "rev-list" a)) args) "2\t3\n")
+                    ((cl-some (lambda (a) (string-match-p "git push" a)) args)
+                     (setq push-called t) "")
+                    (t "")))))
+        (should-error
+         (devsy-backend-migrate-workspace ws "ssh-gpu-b" :strategy 'git-sync :on-behind 'abort)
+         :type 'user-error)
+        (should-not push-called)))
+    ;; 2. `rebase' runs git pull --rebase (with rebase --abort guard) before push
+    (let ((cmds '()))
+      (cl-letf (((symbol-function 'devsy-backend-run-sync)
+                 (lambda (_backend args &optional _allow _timeout)
+                   (push args cmds)
+                   (cond
+                    ((cl-some (lambda (a) (string-match-p "git status" a)) args) "")
+                    ((cl-some (lambda (a) (string-match-p "rev-list" a)) args) "1\t2\n")
+                    (t "")))))
+        (devsy-backend-migrate-workspace ws "ssh-gpu-b"
+                                         :strategy 'git-sync
+                                         :source-action 'keep
+                                         :on-behind 'rebase)
+        (let ((ordered (nreverse cmds)))
+          (should (cl-some (lambda (a) (cl-some (lambda (s) (string-match-p "git rebase --abort" s)) a))
+                           ordered))
+          (should (cl-some (lambda (a) (cl-some (lambda (s) (string-match-p "git push" s)) a))
+                           ordered)))))
+    ;; 3. `branch' pushes to a temporary migrate/ branch without touching origin/main
+    (let ((cmds '()))
+      (cl-letf (((symbol-function 'devsy-backend-run-sync)
+                 (lambda (_backend args &optional _allow _timeout)
+                   (push args cmds)
+                   (cond
+                    ((cl-some (lambda (a) (string-match-p "git status" a)) args) "")
+                    ((cl-some (lambda (a) (string-match-p "rev-list" a)) args) "1\t4\n")
+                    (t "")))))
+        (let ((res (devsy-backend-migrate-workspace ws "ssh-gpu-b"
+                                                    :strategy 'git-sync
+                                                    :source-action 'keep
+                                                    :on-behind 'branch)))
+          (should (eq (plist-get res :strategy) 'git-sync-branch))
+          (let ((ordered (nreverse cmds)))
+            (should (cl-some (lambda (a) (cl-some (lambda (s) (string-match-p "refs/heads/migrate/api-server-" s)) a))
+                             ordered))
+            (should (cl-some (lambda (a) (cl-some (lambda (s) (string-match-p "git checkout -B" s)) a))
+                             ordered))))))))
+
 (provide 'devsy-test)
 ;;; devsy-test.el ends here
