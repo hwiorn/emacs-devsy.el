@@ -536,5 +536,32 @@
         (should (equal (plist-get (cdr callback-result) :target-id) "api-server-ralab03"))
         (should (equal (plist-get (cdr callback-result) :snapshot-id) "snap-async-1"))))))
 
+(ert-deftest devsy-test-multi-workspace-isolation-and-buffer-detection ()
+  "Verify concurrent multi-workspace dashboards, TRAMP detection, and op lock."
+  ;; TRAMP buffer workspace auto-detection
+  (should (equal (devsy-tramp-buffer-workspace-id "/devsy:api-a:/workspaces/api") "api-a"))
+  (should (equal (devsy-tramp-buffer-workspace-id "/devpod:legacy-b:/app") "legacy-b"))
+  (should (equal (devsy-tramp-buffer-workspace-id "/rpc:api-a.devsy:/workspaces/api") "api-a"))
+  (should (equal (devsy-tramp-buffer-workspace-id "/ssh:user@api-a.devsy:/workspaces/api") "api-a"))
+  (should (null (devsy-tramp-buffer-workspace-id "/tmp/local-project")))
+  ;; Separate session dashboard buffers keep buffer-local provider isolation
+  (let ((b1 (devsy-ui--ensure-buffer "default" "ssh-ralab02"))
+        (b2 (devsy-ui--ensure-buffer "default" "ssh-ralab03")))
+    (unwind-protect
+        (progn
+          (should-not (eq b1 b2))
+          (should (equal (buffer-local-value 'devsy-provider-name b1) "ssh-ralab02"))
+          (should (equal (buffer-local-value 'devsy-provider-name b2) "ssh-ralab03")))
+      (when (buffer-live-p b1) (kill-buffer b1))
+      (when (buffer-live-p b2) (kill-buffer b2))))
+  ;; Same-workspace exclusive lock blocks conflict while different workspaces run freely
+  (unwind-protect
+      (progn
+        (devsy-backend--acquire-op "ws-a" "migrate->b")
+        (should-error (devsy-backend--acquire-op "ws-a" "delete") :type 'user-error)
+        (should (devsy-backend--acquire-op "ws-b" "migrate->c")))
+    (devsy-backend--release-op "ws-a")
+    (devsy-backend--release-op "ws-b")))
+
 (provide 'devsy-test)
 ;;; devsy-test.el ends here

@@ -145,6 +145,18 @@ TAB in `find-file' never freezes Emacs."
       (push (list nil (format "%s.devpod" (devsy-workspace-id ws))) hosts))
     (nreverse hosts)))
 
+(defun devsy-tramp-buffer-workspace-id (&optional dir)
+  "Extract the workspace ID from TRAMP DIR (or `default-directory'), or nil.
+Recognizes `/devsy:<ws>:', `/devpod:<ws>:', `/ssh:<ws>.devsy:',
+`/ssh:<ws>.devpod:', `/rpc:<ws>.devsy:', and `/rpc:<ws>.devpod:'."
+  (let ((path (or dir default-directory)))
+    (when (stringp path)
+      (cond
+       ((string-match "\\`/\\(?:devsy\\|devpod\\):\\([^:/|]+\\):" path)
+        (match-string 1 path))
+       ((string-match "\\`/\\(?:ssh\\|sshx\\|scp\\|rpc\\):\\(?:[^@:/|]+@\\)?\\([^:/|]+\\)\\.\\(?:devsy\\|devpod\\):" path)
+        (match-string 1 path))))))
+
 (defun devsy-tramp-cleanup-workspace (workspace)
   "Flush cached TRAMP connections and properties for WORKSPACE."
   (let* ((id (devsy-workspace-id workspace))

@@ -968,16 +968,28 @@ Calls `(funcall ON-DONE OK LAST-STDOUT)' when finished."
      (lambda (ok _out)
        (when callback (funcall callback ok))))))
 
+(defvar devsy-backend--active-ops (make-hash-table :test 'equal)
+  "Map from workspace ID to active exclusive operation label, or nil.")
+
+(defun devsy-backend--acquire-op (ws-id label)
+  "Mark WS-ID as running exclusive operation LABEL, or error if busy."
+  (when-let* ((cur (gethash ws-id devsy-backend--active-ops)))
+    (user-error "Workspace `%s' already has an active operation: %s" ws-id cur))
+  (puthash ws-id label devsy-backend--active-ops))
+
+(defun devsy-backend--release-op (ws-id)
+  "Clear active exclusive operation marker for WS-ID."
+  (remhash ws-id devsy-backend--active-ops))
+
 (cl-defun devsy-backend-migrate-workspace-async (workspace target-provider
                                                            &key (strategy 'auto)
                                                            (on-behind 'abort)
                                                            new-id
                                                            callback)
   "Asynchronously migrate WORKSPACE to TARGET-PROVIDER without freezing Emacs.
-Streams live progress to `*devsy-migrate:<ws>*'.  Invokes CALLBACK with
-`(OK RESULT-PLIST)' on completion, where RESULT-PLIST contains
-`:target-id', `:snapshot-id', and `:strategy'.  Never touches the source
-workspace so the caller can prompt for cleanup confirmation after success."
+Streams live progress to `*devsy-migrate:<ws>-><target>*'.  Allows parallel
+operations on different workspaces while guarding against conflicting
+operations on the same workspace."
   (let* ((bk (devsy-workspace-backend workspace))
          (ws-id (devsy-workspace-id workspace))
          (source (devsy-workspace-source workspace))
@@ -985,9 +997,13 @@ workspace so the caller can prompt for cleanup confirmation after success."
          (dir (shell-quote-argument
                (if (and folder (not (string-empty-p folder))) folder "/workspaces")))
          (target-id (or new-id (format "%s-%s" ws-id target-provider)))
-         (buf-name (format "*devsy-migrate:%s*" ws-id))
+         (buf-name (format "*devsy-migrate:%s->%s*" ws-id target-provider))
          (use-snapshot (and (devsy-backend-supports-p bk 'snapshot)
-                            (memq strategy '(auto snapshot)))))
+                            (memq strategy '(auto snapshot))))
+         (finish (lambda (ok res)
+                   (devsy-backend--release-op ws-id)
+                   (when callback (funcall callback ok res)))))
+    (devsy-backend--acquire-op ws-id (format "migrate->%s" target-provider))
     (pop-to-buffer (get-buffer-create buf-name))
     (cond
      ;; 1. Git-sync async pipeline
@@ -1031,11 +1047,10 @@ workspace so the caller can prompt for cleanup confirmation after success."
         (devsy-backend-run-async-chain
          bk steps buf-name
          (lambda (ok _out)
-           (when callback
-             (funcall callback ok
-                      (list :target-id target-id
-                            :snapshot-id nil
-                            :strategy (if temp-branch 'git-sync-branch 'git-sync))))))))
+           (funcall finish ok
+                    (list :target-id target-id
+                          :snapshot-id nil
+                          :strategy (if temp-branch 'git-sync-branch 'git-sync)))))))
      ;; 2. Snapshot async pipeline (with recreate fallback on `auto')
      (use-snapshot
       (devsy-backend-run-async-chain
@@ -1058,14 +1073,13 @@ workspace so the caller can prompt for cleanup confirmation after success."
                                     bk 'snapshot-restore snap-id target-provider new-id)))
               buf-name
               (lambda (ok2 _out2)
-                (when callback
-                  (funcall callback ok2
-                           (list :target-id target-id
-                                 :snapshot-id snap-id
-                                 :strategy 'snapshot))))))
+                (funcall finish ok2
+                         (list :target-id target-id
+                               :snapshot-id snap-id
+                               :strategy 'snapshot)))))
             ((eq strategy 'snapshot)
              (message "Snapshot migration failed: no snapshot ID returned for `%s'" ws-id)
-             (when callback (funcall callback nil nil)))
+             (funcall finish nil nil))
             (t
              ;; Auto fallback to recreate on target-provider
              (devsy-backend-run-async-chain
@@ -1075,14 +1089,14 @@ workspace so the caller can prompt for cleanup confirmation after success."
                                     (list :provider target-provider :ide "none" :id target-id))))
               buf-name
               (lambda (ok2 _out2)
-                (when callback
-                  (funcall callback ok2
-                           (list :target-id target-id
-                                 :snapshot-id nil
-                                 :strategy 'recreate)))))))))))
+                (funcall finish ok2
+                         (list :target-id target-id
+                               :snapshot-id nil
+                               :strategy 'recreate))))))))))
      ;; 3. Direct recreate async pipeline
      (t
       (when (string-empty-p source)
+        (devsy-backend--release-op ws-id)
         (user-error "Workspace `%s' has no source to recreate on `%s'" ws-id target-provider))
       (devsy-backend-run-async-chain
        bk (list (list :label (format "workspace up on %s" target-provider)
@@ -1091,11 +1105,10 @@ workspace so the caller can prompt for cleanup confirmation after success."
                              (list :provider target-provider :ide "none" :id target-id))))
        buf-name
        (lambda (ok _out)
-         (when callback
-           (funcall callback ok
-                    (list :target-id target-id
-                          :snapshot-id nil
-                          :strategy 'recreate)))))))))
+         (funcall finish ok
+                  (list :target-id target-id
+                        :snapshot-id nil
+                        :strategy 'recreate))))))))
 
 (cl-defun devsy-backend-copy-workspace-async (workspace new-id
                                                         &key target-provider

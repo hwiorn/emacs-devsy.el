@@ -53,10 +53,14 @@
 ;;;; Top-Level Interactive Commands
 
 ;;;###autoload
-(defun devsy ()
-  "Open the `*devsy*' workspace dashboard (non-blocking async refresh)."
-  (interactive)
-  (let ((buf (devsy-ui--ensure-buffer)))
+(defun devsy (&optional arg)
+  "Open the `*devsy*' workspace dashboard (non-blocking async refresh).
+With prefix argument ARG, open an isolated session dashboard scoped to a
+chosen provider so multiple servers can be monitored side by side."
+  (interactive "P")
+  (let* ((prov (when arg
+                 (devsy-integrations-read-provider "Provider for dedicated dashboard: ")))
+         (buf (devsy-ui--ensure-buffer devsy-context-name prov)))
     (pop-to-buffer buf)
     (if noninteractive
         (devsy-ui-refresh)

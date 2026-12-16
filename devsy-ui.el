@@ -691,17 +691,20 @@ Optional FORCE and REMOVE-VOLUMES pass `--force' and `--remove-volumes'."
   (devsy-tramp-copy-path (devsy-ui--require-workspace)))
 
 (defun devsy-ui-stop-at-point ()
-  "Stop the workspace at point."
+  "Stop the workspace at point in its own dedicated output buffer."
   (interactive)
-  (let ((ws (devsy-ui--require-workspace)))
+  (let* ((ws (devsy-ui--require-workspace))
+         (id (devsy-workspace-id ws))
+         (dash (current-buffer)))
     (devsy-backend-run-async
      (devsy-workspace-backend ws)
-     (devsy-backend-build-args (devsy-workspace-backend ws) 'workspace-stop (devsy-workspace-id ws))
-     "*devsy-output*"
+     (devsy-backend-build-args (devsy-workspace-backend ws) 'workspace-stop id)
+     (format "*devsy:stop:%s*" id)
      (lambda (_code _buf)
-       (when-let* ((buf (get-buffer devsy-ui-buffer-name)))
-         (with-current-buffer buf (devsy-ui-refresh)))))
-    (message "Stopping workspace `%s'..." (devsy-workspace-id ws))))
+       (when (buffer-live-p dash)
+         (with-current-buffer dash
+           (if noninteractive (devsy-ui-refresh) (devsy-ui-refresh-async))))))
+    (message "Stopping workspace `%s'..." id)))
 
 (defun devsy-ui-start-at-point (&optional recreate)
   "Start or resume the workspace at point.
@@ -709,15 +712,18 @@ With prefix arg RECREATE, pass `--recreate' to rebuild the container."
   (interactive "P")
   (let* ((ws (devsy-ui--require-workspace))
          (bk (devsy-workspace-backend ws))
-         (id (devsy-workspace-id ws)))
+         (id (devsy-workspace-id ws))
+         (dash (current-buffer))
+         (out-buf (format "*devsy:%s:%s*" (if recreate "rebuild" "up") id)))
     (devsy-backend-run-async
      bk (devsy-backend-build-args bk 'workspace-up id
                                   (list :ide "none" :recreate (and recreate t)))
-     "*devsy-output*"
+     out-buf
      (lambda (_code _buf)
-       (when-let* ((buf (get-buffer devsy-ui-buffer-name)))
-         (with-current-buffer buf (devsy-ui-refresh)))))
-    (pop-to-buffer "*devsy-output*")
+       (when (buffer-live-p dash)
+         (with-current-buffer dash
+           (if noninteractive (devsy-ui-refresh) (devsy-ui-refresh-async))))))
+    (pop-to-buffer out-buf)
     (message "%s workspace `%s'..." (if recreate "Rebuilding" "Starting") id)))
 
 (defun devsy-ui-rebuild-at-point ()
@@ -1254,12 +1260,19 @@ Prompts the user to choose `abort', `rebase', or `branch' if behind > 0."
   (setq tabulated-list-padding 2)
   (hl-line-mode 1))
 
-(defun devsy-ui--ensure-buffer ()
-  "Return the `*devsy*' dashboard buffer, creating and initializing it if needed."
-  (let ((buf (get-buffer-create devsy-ui-buffer-name)))
+(defun devsy-ui--ensure-buffer (&optional context provider)
+  "Return a `devsy-mode' dashboard buffer, isolated by CONTEXT and PROVIDER.
+When both CONTEXT and PROVIDER are nil, reuse `*devsy*'; otherwise create
+a dedicated session buffer `*devsy:<ctx>@<prov>*' with buffer-local scope."
+  (let* ((buf-name (if (or context provider)
+                       (format "*devsy:%s@%s*" (or context "default") (or provider "all"))
+                     devsy-ui-buffer-name))
+         (buf (get-buffer-create buf-name)))
     (with-current-buffer buf
       (unless (derived-mode-p 'devsy-mode)
-        (devsy-mode)))
+        (devsy-mode))
+      (when context (setq-local devsy-context-name context))
+      (when provider (setq-local devsy-provider-name provider)))
     buf))
 
 (provide 'devsy-ui)
