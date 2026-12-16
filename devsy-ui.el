@@ -837,7 +837,7 @@ With prefix arg RECREATE, pass `--recreate' to rebuild the container."
    ("u" "Create / Up workspace" devsy-ui--up-execute)])
 
 (defun devsy-ui--migrate-execute ()
-  "Execute A -> B workspace migration using active Transient arguments."
+  "Execute A -> B workspace migration with sync and confirmed cleanup."
   (interactive)
   (let* ((args (transient-args 'devsy-migrate-transient))
          (ws (devsy-ui--require-workspace))
@@ -849,25 +849,43 @@ With prefix arg RECREATE, pass `--recreate' to rebuild the container."
                                           (devsy-workspace-provider ws))
                                   provs nil nil))
          (strategy (intern (or (transient-arg-value "--strategy=" args) "auto")))
-         (source-act (intern (or (transient-arg-value "--source=" args) "stop"))))
+         (remove-vols (member "--remove-volumes" args))
+         (clean-snap (member "--cleanup-snapshot" args)))
     (when (string-empty-p target)
       (user-error "Target provider cannot be empty"))
-    (devsy-backend-migrate-workspace ws target
-                                     :strategy strategy
-                                     :source-action source-act)
-    (when (derived-mode-p 'devsy-mode) (devsy-ui-refresh))
-    (message "Migrated `%s' -> `%s' (strategy=%s, source=%s)"
-             (devsy-workspace-id ws) target strategy source-act)))
+    ;; Step 1: Migrate while keeping source intact until user confirms cleanup
+    (let* ((res (devsy-backend-migrate-workspace
+                 ws target
+                 :strategy strategy
+                 :source-action 'keep))
+           (snap-id (plist-get res :snapshot-id))
+           (used (plist-get res :strategy)))
+      (message "Migrated `%s' -> `%s' via %s" (devsy-workspace-id ws) target used)
+      ;; Step 2: Explicit user confirmation before old workspace & residual cleanup
+      (when (yes-or-no-p
+             (format "Clean up old workspace `%s' on `%s' (volumes=%s%s) and TRAMP cache? "
+                     (devsy-workspace-id ws)
+                     (devsy-workspace-provider ws)
+                     (if remove-vols "yes" "no")
+                     (if (and clean-snap snap-id)
+                         (format ", snapshot=%s" snap-id)
+                       "")))
+        (devsy-backend-cleanup-workspace
+         ws remove-vols (and clean-snap snap-id))
+        (devsy-tramp-cleanup-workspace ws)
+        (message "Cleaned up old workspace `%s' and residual artifacts"
+                 (devsy-workspace-id ws))))
+    (when (derived-mode-p 'devsy-mode) (devsy-ui-refresh))))
 
 (transient-define-prefix devsy-migrate-transient ()
-  "Migrate a workspace from Provider A to Provider B."
-  ["Migration Options"
-   ("-s" "Strategy (auto/snapshot/recreate)" "--strategy="
-    :choices ("auto" "snapshot" "recreate")
-    :init-value (lambda (obj) (oset obj value "auto")))
-   ("-a" "Source workspace action (stop/delete/keep)" "--source="
-    :choices ("stop" "delete" "keep")
-    :init-value (lambda (obj) (oset obj value "stop")))]
+  "Migrate a workspace from Provider A to Provider B with sync & cleanup."
+  ["Sync Strategy"
+   ("-s" "Strategy (auto/snapshot/git-sync/recreate)" "--strategy="
+    :choices ("auto" "snapshot" "git-sync" "recreate")
+    :init-value (lambda (obj) (oset obj value "auto")))]
+  ["Post-Migration Cleanup (Confirmed After Transfer)"
+   ("-v" "Remove old workspace volumes (--remove-volumes)" "--remove-volumes")
+   ("-c" "Delete temporary migration snapshot" "--cleanup-snapshot")]
   ["Execute"
    ("M" "Migrate workspace (A -> B)" devsy-ui--migrate-execute)])
 

@@ -128,9 +128,9 @@
   (devsy-tramp-enable)
   (should (assoc "devsy" tramp-methods))
   (should (assoc "devpod" tramp-methods))
-  ;; Completion helpers return expected host candidates
-  (cl-letf (((symbol-function 'devsy-backend-list-workspaces)
-             (lambda (backend &optional _ignore)
+  ;; Completion helpers return expected host candidates without blocking
+  (cl-letf (((symbol-function 'devsy-backend-list-workspaces-cached)
+             (lambda (backend)
                (pcase backend
                  ('devsy (devsy-backend-parse-workspaces 'devsy devsy-test--devsy-workspaces-json))
                  ('devpod (devsy-backend-parse-workspaces 'devpod devsy-test--devpod-workspaces-json))))))
@@ -333,6 +333,52 @@
                      (gethash "ghcr.io/devcontainers/features/node:1"
                               (gethash "features" cfg))))))
       (delete-directory tmp t))))
+
+(ert-deftest devsy-test-git-sync-migration-and-residual-cleanup ()
+  "Verify git-sync (push -> up -> pull) migration and residual cleanup."
+  (let ((cmds '()))
+    (cl-letf (((symbol-function 'devsy-backend-run-sync)
+               (lambda (backend args &optional _allow _timeout)
+                 (push (cons backend args) cmds)
+                 "{\"status\":\"ok\"}")))
+      (let* ((ws (make-devsy-workspace :id "api-server"
+                                       :backend 'devsy
+                                       :provider "ssh-prod-a"
+                                       :source "https://github.com/hwiorn/api"
+                                       :folder "/workspaces/api"))
+             (res (devsy-backend-migrate-workspace ws "ssh-gpu-b"
+                                                   :strategy 'git-sync
+                                                   :source-action 'keep)))
+        (should (eq (plist-get res :strategy) 'git-sync))
+        (let ((ordered (nreverse cmds)))
+          (should (cl-some (lambda (c) (and (member "exec" (cdr c))
+                                            (cl-some (lambda (a) (string-match-p "git push" a)) (cdr c))))
+                           ordered))
+          (should (cl-some (lambda (c) (and (member "up" (cdr c))
+                                            (member "ssh-gpu-b" (cdr c))))
+                           ordered))
+          (should (cl-some (lambda (c) (and (member "exec" (cdr c))
+                                            (cl-some (lambda (a) (string-match-p "git pull" a)) (cdr c))))
+                           ordered)))
+        ;; Residual cleanup deletes workspace (--remove-volumes) + temp snapshot
+        (setq cmds nil)
+        (devsy-backend-cleanup-workspace ws t "snap-tmp-1")
+        (let ((ordered (nreverse cmds)))
+          (should (cl-some (lambda (c) (and (member "delete" (cdr c))
+                                            (member "--remove-volumes" (cdr c))))
+                           ordered))
+          (should (cl-some (lambda (c) (and (member "snapshot" (cdr c))
+                                            (member "snap-tmp-1" (cdr c))))
+                           ordered)))))))
+
+(ert-deftest devsy-test-sync-timeout-prevents-freeze ()
+  "Verify `devsy-backend-run-sync' aborts stalled commands after timeout."
+  (let ((devsy-executable "sleep")
+        (start (float-time)))
+    (should-error
+     (devsy-backend-run-sync 'devsy '("5") nil 0.2)
+     :type 'user-error)
+    (should (< (- (float-time) start) 2.0))))
 
 (provide 'devsy-test)
 ;;; devsy-test.el ends here

@@ -111,26 +111,51 @@ rewrites `/devsy:<ws>:<dir>' to `/rpc:<ws>.devsy:<dir>' and
               (match-string 3 path))
     path))
 
+(defcustom devsy-tramp-nonblocking-completion t
+  "Non-nil means TRAMP completion returns cached workspaces immediately.
+When cache is stale, a background async refresh is triggered so pressing
+TAB in `find-file' never freezes Emacs."
+  :type 'boolean
+  :group 'devsy)
+
 ;;;; Dynamic TRAMP Completion Functions
+
+(defun devsy-tramp--workspaces-for-completion (backend)
+  "Return workspaces for BACKEND without freezing the UI when nonblocking."
+  (if devsy-tramp-nonblocking-completion
+      (devsy-backend-list-workspaces-cached backend)
+    (devsy-backend-list-workspaces backend t)))
 
 (defun devsy-tramp--complete-devsy-workspaces (&optional _ignored)
   "Return TRAMP completion candidates for `devsy' workspaces."
   (mapcar (lambda (ws) (list nil (devsy-workspace-id ws)))
-          (devsy-backend-list-workspaces 'devsy t)))
+          (devsy-tramp--workspaces-for-completion 'devsy)))
 
 (defun devsy-tramp--complete-devpod-workspaces (&optional _ignored)
   "Return TRAMP completion candidates for `devpod' workspaces."
   (mapcar (lambda (ws) (list nil (devsy-workspace-id ws)))
-          (devsy-backend-list-workspaces 'devpod t)))
+          (devsy-tramp--workspaces-for-completion 'devpod)))
 
 (defun devsy-tramp--complete-ssh-domain-hosts (&optional _ignored)
   "Return TRAMP host completions for `<ws>.devsy' and `<ws>.devpod' domains."
   (let (hosts)
-    (dolist (ws (devsy-backend-list-workspaces 'devsy t))
+    (dolist (ws (devsy-tramp--workspaces-for-completion 'devsy))
       (push (list nil (format "%s.devsy" (devsy-workspace-id ws))) hosts))
-    (dolist (ws (devsy-backend-list-workspaces 'devpod t))
+    (dolist (ws (devsy-tramp--workspaces-for-completion 'devpod))
       (push (list nil (format "%s.devpod" (devsy-workspace-id ws))) hosts))
     (nreverse hosts)))
+
+(defun devsy-tramp-cleanup-workspace (workspace)
+  "Flush cached TRAMP connections and properties for WORKSPACE."
+  (let* ((id (devsy-workspace-id workspace))
+         (bk (devsy-workspace-backend workspace))
+         (method (if (eq bk 'devpod) "devpod" "devsy"))
+         (ssh-host (devsy-tramp-ssh-host workspace))
+         (vecs (list (make-tramp-file-name :method method :host id)
+                     (make-tramp-file-name :method "ssh" :host ssh-host)
+                     (make-tramp-file-name :method "rpc" :host ssh-host))))
+    (dolist (vec vecs)
+      (ignore-errors (tramp-cleanup-connection vec t t)))))
 
 (defun devsy-tramp--append-completion-fn (method fn)
   "Append (FN \"\") to TRAMP completion functions for METHOD without duplicates."

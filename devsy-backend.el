@@ -60,6 +60,12 @@ When nil, use the backend's current default provider."
   :type 'integer
   :group 'devsy)
 
+(defcustom devsy-sync-timeout 5.0
+  "Maximum seconds to wait for synchronous CLI calls before aborting.
+Prevents Emacs UI freezes when a remote provider or network hangs."
+  :type 'number
+  :group 'devsy)
+
 ;;;; Data Structures
 
 (cl-defstruct (devsy-workspace (:copier nil))
@@ -337,31 +343,81 @@ include `--provider'."
 
        (_ (user-error "Operation %S is not supported on backend %S" operation backend))))))
 
-;;;; Process Execution
+;;;; Process Execution (Timeout-Guarded Sync & Non-Blocking Async)
 
-(defun devsy-backend-run-sync (backend args &optional allow-fail)
+(defun devsy-backend-run-sync (backend args &optional allow-fail timeout)
   "Run BACKEND CLI synchronously with ARGS and return stdout string.
-If ALLOW-FAIL is nil and the process exits non-zero, signal a `user-error'."
+Aborts after TIMEOUT seconds (default `devsy-sync-timeout') to prevent
+Emacs freezes.  If ALLOW-FAIL is nil and the process fails or times out,
+signal a `user-error'."
   (let* ((exe (devsy-backend-executable backend))
-         (stderr-file (make-temp-file "devsy-stderr-")))
+         (limit (or timeout devsy-sync-timeout))
+         (out-buf (generate-new-buffer " *devsy-sync-out*"))
+         (err-buf (generate-new-buffer " *devsy-sync-err*"))
+         (timed-out nil)
+         (proc nil))
     (unwind-protect
-        (with-temp-buffer
-          (let ((status (apply #'call-process exe nil (list t stderr-file) nil args)))
-            (if (and (integerp status) (zerop status))
-                (buffer-string)
-              (let ((err (string-trim
-                          (with-temp-buffer
-                            (insert-file-contents stderr-file)
-                            (buffer-string)))))
-                (if allow-fail
-                    nil
-                  (user-error "%s failed (exit %s): %s"
-                              exe status
-                              (if (string-empty-p err)
-                                  (string-trim (buffer-string))
-                                err)))))))
-      (when (file-exists-p stderr-file)
-        (delete-file stderr-file)))))
+        (progn
+          (setq proc
+                (make-process
+                 :name (format "devsy-sync-%s" backend)
+                 :buffer out-buf
+                 :stderr err-buf
+                 :command (cons exe args)
+                 :connection-type 'pipe
+                 :noquery t))
+          (let ((deadline (+ (float-time) limit)))
+            (while (and (process-live-p proc) (< (float-time) deadline))
+              (accept-process-output proc 0.05)))
+          (when (process-live-p proc)
+            (setq timed-out t)
+            (delete-process proc))
+          (let ((status (and (not timed-out) (process-exit-status proc)))
+                (stdout (with-current-buffer out-buf (buffer-string)))
+                (stderr (string-trim (with-current-buffer err-buf (buffer-string)))))
+            (cond
+             ((and (not timed-out) (integerp status) (zerop status))
+              stdout)
+             (allow-fail nil)
+             (timed-out
+              (user-error "%s timed out after %.1fs: %s"
+                          exe limit (mapconcat #'identity args " ")))
+             (t
+              (user-error "%s failed (exit %s): %s"
+                          exe status
+                          (if (string-empty-p stderr) (string-trim stdout) stderr))))))
+      (when (and proc (process-live-p proc))
+        (delete-process proc))
+      (when (buffer-live-p out-buf) (kill-buffer out-buf))
+      (when (buffer-live-p err-buf) (kill-buffer err-buf)))))
+
+(defun devsy-backend-run-async-capture (backend args callback)
+  "Run BACKEND CLI asynchronously with ARGS and invoke CALLBACK.
+CALLBACK receives `(EXIT-CODE STDOUT STDERR)'.  Never blocks the UI."
+  (let* ((exe (devsy-backend-executable backend))
+         (out-buf (generate-new-buffer " *devsy-async-out*"))
+         (err-buf (generate-new-buffer " *devsy-async-err*")))
+    (make-process
+     :name (format "devsy-async-%s" backend)
+     :buffer out-buf
+     :stderr err-buf
+     :command (cons exe args)
+     :connection-type 'pipe
+     :noquery t
+     :sentinel
+     (lambda (proc _event)
+       (when (memq (process-status proc) '(exit signal))
+         (let ((code (process-exit-status proc))
+               (stdout (if (buffer-live-p out-buf)
+                           (with-current-buffer out-buf (buffer-string))
+                         ""))
+               (stderr (if (buffer-live-p err-buf)
+                           (with-current-buffer err-buf (buffer-string))
+                         "")))
+           (when (buffer-live-p out-buf) (kill-buffer out-buf))
+           (when (buffer-live-p err-buf) (kill-buffer err-buf))
+           (when callback
+             (funcall callback code stdout stderr))))))))
 
 (defun devsy-backend-run-async (backend args &optional buffer-name callback)
   "Run BACKEND CLI asynchronously with ARGS in BUFFER-NAME.
@@ -374,7 +430,12 @@ after the process finishes."
         (goto-char (point-max))
         (unless (bobp) (insert "\n"))
         (insert (format "$ %s %s\n" exe (mapconcat #'identity args " ")))))
-    (let ((proc (apply #'start-process (format "devsy-%s" backend) buf exe args)))
+    (let ((proc (make-process
+                 :name (format "devsy-%s" backend)
+                 :buffer buf
+                 :command (cons exe args)
+                 :connection-type 'pipe
+                 :noquery t)))
       (set-process-sentinel
        proc
        (lambda (process _event)
@@ -523,6 +584,44 @@ after the process finishes."
 
 ;;;; High-Level Backend Queries & Actions
 
+(defvar devsy-backend--refreshing-backends (make-hash-table :test 'eq)
+  "Tracks in-flight background workspace refresh processes per backend.")
+
+(defun devsy-backend-list-workspaces-cached (backend)
+  "Return cached workspaces for BACKEND immediately without blocking.
+Triggers a background async refresh when cache is missing or expired."
+  (let* ((bk (or backend (devsy-backend-active)))
+         (cached (gethash bk devsy-backend--workspace-cache))
+         (now (float-time))
+         (fresh (and cached (< (- now (car cached)) devsy-cache-ttl))))
+    (unless (or fresh
+                (gethash bk devsy-backend--refreshing-backends)
+                (not (devsy-backend-available-p bk)))
+      (puthash bk t devsy-backend--refreshing-backends)
+      (devsy-backend-run-async-capture
+       bk (devsy-backend-build-args bk 'workspace-list)
+       (lambda (code stdout _stderr)
+         (remhash bk devsy-backend--refreshing-backends)
+         (when (zerop code)
+           (puthash bk (cons (float-time)
+                             (devsy-backend-parse-workspaces bk stdout))
+                    devsy-backend--workspace-cache)))))
+    (cdr cached)))
+
+(defun devsy-backend-list-workspaces-async (backend callback)
+  "Fetch workspaces for BACKEND asynchronously and pass list to CALLBACK."
+  (let ((bk (or backend (devsy-backend-active))))
+    (if (not (devsy-backend-available-p bk))
+        (funcall callback nil)
+      (devsy-backend-run-async-capture
+       bk (devsy-backend-build-args bk 'workspace-list)
+       (lambda (code stdout _stderr)
+         (let ((items (when (zerop code)
+                        (devsy-backend-parse-workspaces bk stdout))))
+           (when (zerop code)
+             (puthash bk (cons (float-time) items) devsy-backend--workspace-cache))
+           (funcall callback items)))))))
+
 (defun devsy-backend-list-workspaces (&optional backend use-cache)
   "List workspaces for BACKEND (defaults to `devsy-backend-active').
 When USE-CACHE is non-nil, return cached results within `devsy-cache-ttl'."
@@ -579,21 +678,75 @@ When USE-CACHE is non-nil, return cached results within `devsy-cache-ttl'."
     (devsy-backend-clear-cache)
     (message "Switched %s context to %s" bk context-name)))
 
+(defun devsy-backend-cleanup-workspace (workspace &optional remove-volumes snapshot-id)
+  "Delete old WORKSPACE (with optional REMOVE-VOLUMES) and residual artifacts.
+When SNAPSHOT-ID is non-nil and backend supports snapshots, also delete
+the temporary migration snapshot.  Clears TRAMP connection caches."
+  (let ((bk (devsy-workspace-backend workspace))
+        (ws-id (devsy-workspace-id workspace)))
+    (devsy-backend-run-sync
+     bk (devsy-backend-build-args
+         bk 'workspace-delete ws-id
+         (list :force t :remove-volumes (and remove-volumes t)))
+     t)
+    (when (and snapshot-id (devsy-backend-supports-p bk 'snapshot))
+      (devsy-backend-run-sync
+       bk (devsy-backend-build-args bk 'snapshot-delete snapshot-id) t))
+    (devsy-backend-clear-cache)
+    t))
+
 (cl-defun devsy-backend-migrate-workspace (workspace target-provider
                                                      &key (strategy 'auto)
                                                      (source-action 'stop)
+                                                     (remove-volumes nil)
+                                                     (cleanup-snapshot nil)
                                                      new-id)
   "Migrate WORKSPACE from its current provider to TARGET-PROVIDER (A -> B).
-STRATEGY can be `auto', `snapshot', or `recreate'.
+STRATEGY can be:
+- `auto': snapshot transfer on `devsy' with recreate fallback.
+- `snapshot': create snapshot on A and restore on B (errors if no snapshot ID).
+- `git-sync': run `git push' inside A, provision on B, then `git pull --rebase'.
+- `recreate': re-provision source directly on B.
 SOURCE-ACTION can be `keep', `stop', or `delete'.
-Optional NEW-ID overrides the workspace ID on TARGET-PROVIDER."
+When REMOVE-VOLUMES is non-nil and SOURCE-ACTION is `delete', pass
+`--remove-volumes'.  When CLEANUP-SNAPSHOT is non-nil, delete the
+temporary migration snapshot after restore.
+Returns a plist `(:target-id ID :snapshot-id SNAP :strategy USED)'."
   (let* ((bk (devsy-workspace-backend workspace))
          (ws-id (devsy-workspace-id workspace))
          (source (devsy-workspace-source workspace))
+         (folder (devsy-workspace-folder workspace))
+         (target-id (or new-id (format "%s-%s" ws-id target-provider)))
          (use-snapshot (and (devsy-backend-supports-p bk 'snapshot)
                             (memq strategy '(auto snapshot))))
+         (created-snap-id nil)
+         (used-strategy strategy)
          (migrated nil))
-    (when use-snapshot
+    (cond
+     ;; 1. Git Push -> Provision on B -> Git Pull sync workflow
+     ((eq strategy 'git-sync)
+      (when (string-empty-p source)
+        (user-error "Workspace `%s' has no git source for git-sync migration" ws-id))
+      (let ((push-cmd (format "cd %s && git push"
+                              (shell-quote-argument
+                               (if (and folder (not (string-empty-p folder)))
+                                   folder "/workspaces")))))
+        (devsy-backend-run-sync
+         bk (devsy-backend-build-args bk 'workspace-exec ws-id (list "sh" "-c" push-cmd))))
+      (devsy-backend-run-sync
+       bk (devsy-backend-build-args
+           bk 'workspace-up source
+           (list :provider target-provider :ide "none" :id target-id)))
+      (let ((pull-cmd (format "cd %s && git pull --rebase"
+                              (shell-quote-argument
+                               (if (and folder (not (string-empty-p folder)))
+                                   folder "/workspaces")))))
+        (devsy-backend-run-sync
+         bk (devsy-backend-build-args bk 'workspace-exec target-id (list "sh" "-c" pull-cmd)) t))
+      (setq migrated t
+            used-strategy 'git-sync))
+     ;; 2. Snapshot transfer workflow (devsy)
+     (use-snapshot
       (let* ((snap-out (devsy-backend-run-sync
                         bk
                         (devsy-backend-build-args
@@ -607,12 +760,15 @@ Optional NEW-ID overrides the workspace ID on TARGET-PROVIDER."
                                (alist-get 'name snap-obj)))))
         (if snap-id
             (progn
+              (setq created-snap-id snap-id)
               (devsy-backend-run-sync
                bk
                (devsy-backend-build-args bk 'snapshot-restore snap-id target-provider new-id))
-              (setq migrated t))
+              (setq migrated t
+                    used-strategy 'snapshot))
           (when (eq strategy 'snapshot)
-            (user-error "Snapshot creation for `%s' did not return a snapshot ID" ws-id)))))
+            (user-error "Snapshot creation for `%s' did not return a snapshot ID" ws-id))))))
+    ;; 3. Recreate fallback (devpod or auto fallback)
     (unless migrated
       (when (string-empty-p source)
         (user-error "Workspace `%s' has no source to recreate on provider `%s'"
@@ -621,17 +777,21 @@ Optional NEW-ID overrides the workspace ID on TARGET-PROVIDER."
        bk
        (devsy-backend-build-args
         bk 'workspace-up source
-        (list :provider target-provider
-              :ide "none"
-              :id (or new-id (format "%s-%s" ws-id target-provider))))))
+        (list :provider target-provider :ide "none" :id target-id)))
+      (setq used-strategy 'recreate))
+    ;; 4. Optional post-migration source & residual cleanup
     (pcase source-action
       ('stop
        (devsy-backend-run-sync bk (devsy-backend-build-args bk 'workspace-stop ws-id) t))
       ('delete
-       (devsy-backend-run-sync bk (devsy-backend-build-args bk 'workspace-delete ws-id '(:force t)) t))
-      ('keep nil))
+       (devsy-backend-cleanup-workspace
+        workspace remove-volumes (and cleanup-snapshot created-snap-id)))
+      ('keep
+       (when (and cleanup-snapshot created-snap-id (devsy-backend-supports-p bk 'snapshot))
+         (devsy-backend-run-sync
+          bk (devsy-backend-build-args bk 'snapshot-delete created-snap-id) t))))
     (devsy-backend-clear-cache)
-    t))
+    (list :target-id target-id :snapshot-id created-snap-id :strategy used-strategy)))
 
 (provide 'devsy-backend)
 ;;; devsy-backend.el ends here

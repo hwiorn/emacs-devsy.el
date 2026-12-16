@@ -108,16 +108,30 @@ Optional TRANSPORT overrides `devsy-tramp-transport'."
 
 ;;;###autoload
 (defun devsy-migrate-workspace ()
-  "Migrate a workspace from its current provider to another provider (A -> B)."
+  "Migrate a workspace from Provider A to Provider B with sync and cleanup.
+Supports `snapshot', `git-sync' (push then pull), `auto', and `recreate'.
+Asks explicit confirmation before removing the old workspace and residuals."
   (interactive)
   (let* ((ws (devsy-integrations-read-workspace "Workspace to migrate: "))
          (target (devsy-integrations-read-provider
                   (format "Target provider for `%s': " (devsy-workspace-id ws))
                   (devsy-workspace-backend ws)))
-         (source-action (intern (completing-read "After migration, source workspace: "
-                                                 '("stop" "delete" "keep") nil t nil nil "stop"))))
-    (devsy-backend-migrate-workspace ws target :strategy 'auto :source-action source-action)
-    (message "Migrated `%s' -> `%s'" (devsy-workspace-id ws) target)))
+         (strategy (intern (completing-read "Sync strategy: "
+                                            '("auto" "snapshot" "git-sync" "recreate")
+                                            nil t nil nil "auto")))
+         (res (devsy-backend-migrate-workspace ws target
+                                               :strategy strategy
+                                               :source-action 'keep))
+         (snap-id (plist-get res :snapshot-id)))
+    (message "Migrated `%s' -> `%s' via %s"
+             (devsy-workspace-id ws) target (plist-get res :strategy))
+    (when (yes-or-no-p
+           (format "Delete old workspace `%s', its volumes, residual snapshot, and TRAMP cache? "
+                   (devsy-workspace-id ws)))
+      (devsy-backend-cleanup-workspace ws t snap-id)
+      (devsy-tramp-cleanup-workspace ws)
+      (message "Cleaned up old workspace `%s' and residual files"
+               (devsy-workspace-id ws)))))
 
 ;;;###autoload
 (defun devsy-cleanup-workspaces ()
