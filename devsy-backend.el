@@ -887,5 +887,243 @@ changes.  ON-BEHIND controls upstream divergence (`abort', `rebase', or
      :on-behind on-behind
      :new-id new-id)))
 
+(defun devsy-backend-run-async-chain (backend steps buffer-name on-done)
+  "Run a sequential list of CLI STEPS asynchronously on BACKEND.
+Each step is a plist `(:label STR :args LIST :allow-fail BOOL)'.
+Streams live output to BUFFER-NAME without blocking Emacs.
+Calls `(funcall ON-DONE OK LAST-STDOUT)' when finished."
+  (let ((buf (get-buffer-create (or buffer-name (format "*%s-pipeline*" backend)))))
+    (cl-labels
+        ((run-next (remaining last-out)
+           (if (null remaining)
+               (progn
+                 (devsy-backend-clear-cache)
+                 (when on-done (funcall on-done t last-out)))
+             (let* ((step (car remaining))
+                    (label (or (plist-get step :label) "step"))
+                    (args (plist-get step :args))
+                    (allow-fail (plist-get step :allow-fail))
+                    (exe (devsy-backend-executable backend))
+                    (process-environment (devsy-auth-process-environment))
+                    (cap-buf (generate-new-buffer " *devsy-step-cap*")))
+               (when (buffer-live-p buf)
+                 (with-current-buffer buf
+                   (let ((inhibit-read-only t))
+                     (goto-char (point-max))
+                     (insert (format "\n=== %s ===\n$ %s %s\n"
+                                     label exe (mapconcat #'identity args " "))))))
+               (make-process
+                :name (format "devsy-step-%s" label)
+                :buffer cap-buf
+                :command (cons exe args)
+                :connection-type 'pipe
+                :noquery t
+                :filter
+                (lambda (proc chunk)
+                  (when (buffer-live-p (process-buffer proc))
+                    (with-current-buffer (process-buffer proc)
+                      (goto-char (point-max))
+                      (insert chunk)))
+                  (when (buffer-live-p buf)
+                    (with-current-buffer buf
+                      (let ((inhibit-read-only t))
+                        (goto-char (point-max))
+                        (insert chunk)))))
+                :sentinel
+                (lambda (proc _event)
+                  (when (memq (process-status proc) '(exit signal))
+                    (let ((code (process-exit-status proc))
+                          (out (if (buffer-live-p cap-buf)
+                                   (with-current-buffer cap-buf (buffer-string))
+                                 "")))
+                      (when (buffer-live-p cap-buf) (kill-buffer cap-buf))
+                      (if (or (zerop code) allow-fail)
+                          (run-next (cdr remaining) out)
+                        (when (buffer-live-p buf)
+                          (with-current-buffer buf
+                            (let ((inhibit-read-only t))
+                              (goto-char (point-max))
+                              (insert (format "\n[FAILED exit %d at step: %s]\n" code label)))))
+                        (when on-done (funcall on-done nil out)))))))))))
+      (run-next steps ""))))
+
+(defun devsy-backend-cleanup-workspace-async (workspace &optional remove-volumes snapshot-id callback)
+  "Asynchronously delete old WORKSPACE, volumes, and optional SNAPSHOT-ID."
+  (let* ((bk (devsy-workspace-backend workspace))
+         (ws-id (devsy-workspace-id workspace))
+         (steps
+          (delq nil
+                (list
+                 (list :label (format "delete %s" ws-id)
+                       :args (devsy-backend-build-args
+                              bk 'workspace-delete ws-id
+                              (list :force t :remove-volumes (and remove-volumes t)))
+                       :allow-fail t)
+                 (when (and snapshot-id (devsy-backend-supports-p bk 'snapshot))
+                   (list :label (format "delete snapshot %s" snapshot-id)
+                         :args (devsy-backend-build-args bk 'snapshot-delete snapshot-id)
+                         :allow-fail t))))))
+    (devsy-backend-run-async-chain
+     bk steps (format "*devsy-cleanup:%s*" ws-id)
+     (lambda (ok _out)
+       (when callback (funcall callback ok))))))
+
+(cl-defun devsy-backend-migrate-workspace-async (workspace target-provider
+                                                           &key (strategy 'auto)
+                                                           (on-behind 'abort)
+                                                           new-id
+                                                           callback)
+  "Asynchronously migrate WORKSPACE to TARGET-PROVIDER without freezing Emacs.
+Streams live progress to `*devsy-migrate:<ws>*'.  Invokes CALLBACK with
+`(OK RESULT-PLIST)' on completion, where RESULT-PLIST contains
+`:target-id', `:snapshot-id', and `:strategy'.  Never touches the source
+workspace so the caller can prompt for cleanup confirmation after success."
+  (let* ((bk (devsy-workspace-backend workspace))
+         (ws-id (devsy-workspace-id workspace))
+         (source (devsy-workspace-source workspace))
+         (folder (devsy-workspace-folder workspace))
+         (dir (shell-quote-argument
+               (if (and folder (not (string-empty-p folder))) folder "/workspaces")))
+         (target-id (or new-id (format "%s-%s" ws-id target-provider)))
+         (buf-name (format "*devsy-migrate:%s*" ws-id))
+         (use-snapshot (and (devsy-backend-supports-p bk 'snapshot)
+                            (memq strategy '(auto snapshot)))))
+    (pop-to-buffer (get-buffer-create buf-name))
+    (cond
+     ;; 1. Git-sync async pipeline
+     ((eq strategy 'git-sync)
+      (when (string-empty-p source)
+        (user-error "Workspace `%s' has no git source for git-sync" ws-id))
+      (let* ((temp-branch (when (eq on-behind 'branch)
+                            (format "migrate/%s-%s" ws-id (format-time-string "%Y%m%d-%H%M%S"))))
+             (steps
+              (delq nil
+                    (list
+                     (when (eq on-behind 'rebase)
+                       (list :label "git pull --rebase"
+                             :args (devsy-backend-build-args
+                                    bk 'workspace-exec ws-id
+                                    (list "sh" "-c"
+                                          (format "cd %s && (git pull --rebase || (git rebase --abort; exit 1))" dir)))))
+                     (list :label (if temp-branch (format "git push %s" temp-branch) "git push")
+                           :args (devsy-backend-build-args
+                                  bk 'workspace-exec ws-id
+                                  (list "sh" "-c"
+                                        (if temp-branch
+                                            (format "cd %s && git push origin HEAD:refs/heads/%s"
+                                                    dir (shell-quote-argument temp-branch))
+                                          (format "cd %s && git push" dir)))))
+                     (list :label (format "workspace up on %s" target-provider)
+                           :args (devsy-backend-build-args
+                                  bk 'workspace-up source
+                                  (list :provider target-provider :ide "none" :id target-id)))
+                     (list :label (if temp-branch "checkout migrated branch" "git pull --rebase on target")
+                           :args (devsy-backend-build-args
+                                  bk 'workspace-exec target-id
+                                  (list "sh" "-c"
+                                        (if temp-branch
+                                            (format "cd %s && git fetch origin %s && git checkout -B %s origin/%s"
+                                                    dir (shell-quote-argument temp-branch)
+                                                    (shell-quote-argument temp-branch)
+                                                    (shell-quote-argument temp-branch))
+                                          (format "cd %s && git pull --rebase" dir))))
+                           :allow-fail t)))))
+        (devsy-backend-run-async-chain
+         bk steps buf-name
+         (lambda (ok _out)
+           (when callback
+             (funcall callback ok
+                      (list :target-id target-id
+                            :snapshot-id nil
+                            :strategy (if temp-branch 'git-sync-branch 'git-sync))))))))
+     ;; 2. Snapshot async pipeline (with recreate fallback on `auto')
+     (use-snapshot
+      (devsy-backend-run-async-chain
+       bk (list (list :label (format "snapshot create %s" ws-id)
+                      :args (devsy-backend-build-args
+                             bk 'snapshot-create ws-id (format "migrate-to-%s" target-provider))
+                      :allow-fail (eq strategy 'auto)))
+       buf-name
+       (lambda (ok out)
+         (let* ((snap-obj (and ok (devsy-backend--safe-json-parse out)))
+                (snap-id (and (listp snap-obj)
+                              (or (alist-get 'id snap-obj)
+                                  (alist-get 'ref snap-obj)
+                                  (alist-get 'name snap-obj)))))
+           (cond
+            (snap-id
+             (devsy-backend-run-async-chain
+              bk (list (list :label (format "snapshot restore -> %s" target-provider)
+                             :args (devsy-backend-build-args
+                                    bk 'snapshot-restore snap-id target-provider new-id)))
+              buf-name
+              (lambda (ok2 _out2)
+                (when callback
+                  (funcall callback ok2
+                           (list :target-id target-id
+                                 :snapshot-id snap-id
+                                 :strategy 'snapshot))))))
+            ((eq strategy 'snapshot)
+             (message "Snapshot migration failed: no snapshot ID returned for `%s'" ws-id)
+             (when callback (funcall callback nil nil)))
+            (t
+             ;; Auto fallback to recreate on target-provider
+             (devsy-backend-run-async-chain
+              bk (list (list :label (format "workspace up on %s (fallback)" target-provider)
+                             :args (devsy-backend-build-args
+                                    bk 'workspace-up source
+                                    (list :provider target-provider :ide "none" :id target-id))))
+              buf-name
+              (lambda (ok2 _out2)
+                (when callback
+                  (funcall callback ok2
+                           (list :target-id target-id
+                                 :snapshot-id nil
+                                 :strategy 'recreate)))))))))))
+     ;; 3. Direct recreate async pipeline
+     (t
+      (when (string-empty-p source)
+        (user-error "Workspace `%s' has no source to recreate on `%s'" ws-id target-provider))
+      (devsy-backend-run-async-chain
+       bk (list (list :label (format "workspace up on %s" target-provider)
+                      :args (devsy-backend-build-args
+                             bk 'workspace-up source
+                             (list :provider target-provider :ide "none" :id target-id))))
+       buf-name
+       (lambda (ok _out)
+         (when callback
+           (funcall callback ok
+                    (list :target-id target-id
+                          :snapshot-id nil
+                          :strategy 'recreate)))))))))
+
+(cl-defun devsy-backend-copy-workspace-async (workspace new-id
+                                                        &key target-provider
+                                                        (strategy 'auto)
+                                                        (cleanup-snapshot nil)
+                                                        (on-behind 'abort)
+                                                        callback)
+  "Asynchronously copy WORKSPACE into NEW-ID without freezing Emacs."
+  (let ((dest-provider (or (and target-provider (not (string-empty-p target-provider))
+                                target-provider)
+                           (devsy-workspace-provider workspace))))
+    (when (or (null new-id) (string-empty-p new-id))
+      (user-error "New workspace ID cannot be empty"))
+    (when (string= new-id (devsy-workspace-id workspace))
+      (user-error "New workspace ID must differ from source `%s'" new-id))
+    (devsy-backend-migrate-workspace-async
+     workspace dest-provider
+     :strategy strategy
+     :on-behind on-behind
+     :new-id new-id
+     :callback
+     (lambda (ok res)
+       (let ((snap-id (and ok cleanup-snapshot (plist-get res :snapshot-id))))
+         (when (and snap-id (devsy-backend-supports-p (devsy-workspace-backend workspace) 'snapshot))
+           (devsy-backend-run-async
+            (devsy-workspace-backend workspace)
+            (devsy-backend-build-args (devsy-workspace-backend workspace) 'snapshot-delete snap-id)))
+         (when callback (funcall callback ok res)))))))
+
 (provide 'devsy-backend)
 ;;; devsy-backend.el ends here

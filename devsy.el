@@ -54,11 +54,13 @@
 
 ;;;###autoload
 (defun devsy ()
-  "Open the `*devsy*' workspace dashboard."
+  "Open the `*devsy*' workspace dashboard (non-blocking async refresh)."
   (interactive)
   (let ((buf (devsy-ui--ensure-buffer)))
     (pop-to-buffer buf)
-    (devsy-ui-refresh)))
+    (if noninteractive
+        (devsy-ui-refresh)
+      (devsy-ui-refresh-async))))
 
 ;;;###autoload
 (defun devsy-open (&optional transport)
@@ -109,7 +111,7 @@ Optional TRANSPORT overrides `devsy-tramp-transport'."
 
 ;;;###autoload
 (defun devsy-migrate-workspace ()
-  "Migrate a workspace from Provider A to Provider B with sync and cleanup.
+  "Migrate a workspace from Provider A to Provider B asynchronously.
 Supports `snapshot', `git-sync' (push then pull), `auto', and `recreate'.
 Asks explicit confirmation before removing the old workspace and residuals."
   (interactive)
@@ -120,27 +122,35 @@ Asks explicit confirmation before removing the old workspace and residuals."
          (strategy (intern (completing-read "Sync strategy: "
                                             '("auto" "snapshot" "git-sync" "recreate")
                                             nil t nil nil "auto")))
-         (allow-dirty (devsy-ui--confirm-git-sync-clean ws strategy))
-         (on-behind (devsy-ui--resolve-git-behind ws strategy))
-         (res (devsy-backend-migrate-workspace ws target
-                                               :strategy strategy
-                                               :source-action 'keep
-                                               :allow-dirty allow-dirty
-                                               :on-behind on-behind))
-         (snap-id (plist-get res :snapshot-id)))
-    (message "Migrated `%s' -> `%s' via %s"
-             (devsy-workspace-id ws) target (plist-get res :strategy))
-    (when (yes-or-no-p
-           (format "Delete old workspace `%s', its volumes, residual snapshot, and TRAMP cache? "
-                   (devsy-workspace-id ws)))
-      (devsy-backend-cleanup-workspace ws t snap-id)
-      (devsy-tramp-cleanup-workspace ws)
-      (message "Cleaned up old workspace `%s' and residual files"
-               (devsy-workspace-id ws)))))
+         (on-behind (progn
+                      (devsy-ui--confirm-git-sync-clean ws strategy)
+                      (devsy-ui--resolve-git-behind ws strategy))))
+    (message "Migrating `%s' -> `%s' in background..." (devsy-workspace-id ws) target)
+    (devsy-backend-migrate-workspace-async
+     ws target
+     :strategy strategy
+     :on-behind on-behind
+     :callback
+     (lambda (ok res)
+       (if (not ok)
+           (message "Migration of `%s' failed; see *devsy-migrate:%s*"
+                    (devsy-workspace-id ws) (devsy-workspace-id ws))
+         (let ((snap-id (plist-get res :snapshot-id)))
+           (message "Migrated `%s' -> `%s' via %s"
+                    (devsy-workspace-id ws) target (plist-get res :strategy))
+           (when (yes-or-no-p
+                  (format "Delete old workspace `%s', its volumes, residual snapshot, and TRAMP cache? "
+                          (devsy-workspace-id ws)))
+             (devsy-tramp-cleanup-workspace ws)
+             (devsy-backend-cleanup-workspace-async
+              ws t snap-id
+              (lambda (_ok2)
+                (message "Cleaned up old workspace `%s' and residual files"
+                         (devsy-workspace-id ws)))))))))))
 
 ;;;###autoload
 (defun devsy-copy-workspace ()
-  "Copy a workspace to the same or another provider without touching the source."
+  "Copy a workspace to the same or another provider asynchronously."
   (interactive)
   (let* ((ws (devsy-integrations-read-workspace "Workspace to copy: "))
          (src-id (devsy-workspace-id ws))
@@ -152,17 +162,23 @@ Asks explicit confirmation before removing the old workspace and residuals."
          (strategy (intern (completing-read "Copy strategy: "
                                             '("auto" "snapshot" "git-sync" "recreate")
                                             nil t nil nil "auto")))
-         (allow-dirty (devsy-ui--confirm-git-sync-clean ws strategy))
-         (on-behind (devsy-ui--resolve-git-behind ws strategy))
-         (res (devsy-backend-copy-workspace ws new-id
-                                            :target-provider target
-                                            :strategy strategy
-                                            :allow-dirty allow-dirty
-                                            :on-behind on-behind)))
-    (message "Copied `%s' -> `%s' on `%s' via %s (source kept intact)"
-             src-id (plist-get res :target-id)
-             (if (string-empty-p target) src-prov target)
-             (plist-get res :strategy))))
+         (on-behind (progn
+                      (devsy-ui--confirm-git-sync-clean ws strategy)
+                      (devsy-ui--resolve-git-behind ws strategy))))
+    (message "Copying `%s' -> `%s' in background..." src-id new-id)
+    (devsy-backend-copy-workspace-async
+     ws new-id
+     :target-provider target
+     :strategy strategy
+     :on-behind on-behind
+     :callback
+     (lambda (ok res)
+       (if (not ok)
+           (message "Copy of `%s' failed; see *devsy-migrate:%s*" src-id src-id)
+         (message "Copied `%s' -> `%s' on `%s' via %s (source kept intact)"
+                  src-id (plist-get res :target-id)
+                  (if (string-empty-p target) src-prov target)
+                  (plist-get res :strategy)))))))
 
 ;;;###autoload
 (defun devsy-cleanup-workspaces ()

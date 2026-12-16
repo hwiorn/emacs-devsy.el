@@ -119,7 +119,7 @@
     "3" #'devsy-ui-view-contexts
     "4" #'devsy-ui-view-snapshots
     (kbd "TAB") #'devsy-ui-next-view
-    "gr" #'devsy-ui-refresh
+    "gr" #'devsy-ui-refresh-async
     "?" #'devsy-dispatch
     "q" #'quit-window))
 

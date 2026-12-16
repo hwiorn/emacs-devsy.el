@@ -104,6 +104,12 @@ with the current workspace struct."
 (defvar-local devsy-ui--active-context-cache nil
   "Cached active context name for header-line display.")
 
+(defvar-local devsy-ui--refreshing-p nil
+  "Non-nil while an asynchronous dashboard refresh is in progress.")
+
+(defvar-local devsy-ui--refresh-gen 0
+  "Monotonic counter used to discard stale async refresh responses.")
+
 (defvar devsy-ui--transient-open-p nil
   "Non-nil while a `devsy' Transient popup is currently active.")
 
@@ -206,7 +212,9 @@ with the current workspace struct."
                                 (devsy-ui--tab-label "3" 'contexts "Contexts")
                                 (devsy-ui--tab-label "4" 'snapshots "Snapshots"))
                           " "))
-         (status (format "%s  ctx:%s  prov:%s  tramp:%s" bk ctx prov tramp-label))
+         (status (format "%s  ctx:%s  prov:%s  tramp:%s%s"
+                         bk ctx prov tramp-label
+                         (if devsy-ui--refreshing-p "  [refreshing...]" "")))
          (show-bar (and devsy-show-command-bar (not devsy-ui--transient-open-p))))
     (setq header-line-format
           (if show-bar
@@ -323,11 +331,142 @@ with the current workspace struct."
     (setq devsy-ui--active-provider-cache (and def-prov (devsy-provider-name def-prov)))
     (setq devsy-ui--active-context-cache (and def-ctx (devsy-context-name def-ctx)))))
 
+(defun devsy-ui--format-rows-for-view (view items)
+  "Convert struct ITEMS into `tabulated-list-entries' for VIEW."
+  (pcase view
+    ('workspaces
+     (mapcar
+      (lambda (ws)
+        (let ((id (devsy-workspace-id ws)))
+          (list id
+                (vector (devsy-ui--format-mark id)
+                        id
+                        (devsy-ui--format-status (devsy-workspace-status ws))
+                        (or (devsy-workspace-provider ws) "")
+                        (devsy-ui--short-source (devsy-workspace-source ws))
+                        (or (devsy-workspace-folder ws) "")
+                        (devsy-ui--short-time (devsy-workspace-last-used ws))))))
+      items))
+    ('providers
+     (mapcar
+      (lambda (prov)
+        (let ((name (devsy-provider-name prov)))
+          (list name
+                (vector (devsy-ui--format-mark name)
+                        name
+                        (if (devsy-provider-default-p prov)
+                            (propertize "★ Active" 'face 'devsy-status-running)
+                          "")
+                        (devsy-ui--short-source (devsy-provider-source prov))
+                        (if (devsy-provider-initialized prov) "Initialized" "Configured")))))
+      items))
+    ('contexts
+     (mapcar
+      (lambda (ctx)
+        (let ((name (devsy-context-name ctx)))
+          (list name
+                (vector (devsy-ui--format-mark name)
+                        name
+                        (if (devsy-context-default-p ctx)
+                            (propertize "★ Active" 'face 'devsy-status-running)
+                          "")))))
+      items))
+    ('snapshots
+     (mapcar
+      (lambda (snap)
+        (let ((id (devsy-snapshot-id snap)))
+          (list id
+                (vector (devsy-ui--format-mark id)
+                        id
+                        (or (devsy-snapshot-workspace-id snap) "")
+                        (or (devsy-snapshot-provider snap) "")
+                        (devsy-ui--short-time (devsy-snapshot-created-at snap))
+                        (or (devsy-snapshot-message snap) "")))))
+      items))))
+
+(defun devsy-ui-refresh-async ()
+  "Refresh the current `*devsy*' dashboard view asynchronously without freezing."
+  (interactive)
+  (let* ((buf (current-buffer))
+         (bk (devsy-backend-active))
+         (view devsy-ui--view)
+         (gen (cl-incf devsy-ui--refresh-gen)))
+    (setq devsy-ui--refreshing-p t)
+    (setq tabulated-list-format (devsy-ui--columns-for-view view))
+    (tabulated-list-init-header)
+    (devsy-ui--update-header-line)
+    ;; Refresh provider/context header badges asynchronously
+    (when (devsy-backend-available-p bk)
+      (devsy-backend-run-async-capture
+       bk (devsy-backend-build-args bk 'provider-list)
+       (lambda (code stdout _stderr)
+         (when (and (zerop code) (buffer-live-p buf))
+           (let* ((provs (devsy-backend-parse-providers bk stdout))
+                  (def-p (cl-find-if #'devsy-provider-default-p provs)))
+             (with-current-buffer buf
+               (when (= devsy-ui--refresh-gen gen)
+                 (setq devsy-ui--active-provider-cache
+                       (and def-p (devsy-provider-name def-p)))
+                 (devsy-ui--update-header-line)))))))
+      (devsy-backend-run-async-capture
+       bk (devsy-backend-build-args bk 'context-list)
+       (lambda (code stdout _stderr)
+         (when (and (zerop code) (buffer-live-p buf))
+           (let* ((ctxs (devsy-backend-parse-contexts bk stdout))
+                  (def-c (cl-find-if #'devsy-context-default-p ctxs)))
+             (with-current-buffer buf
+               (when (= devsy-ui--refresh-gen gen)
+                 (setq devsy-ui--active-context-cache
+                       (and def-c (devsy-context-name def-c)))
+                 (devsy-ui--update-header-line))))))))
+    ;; Fetch active view rows asynchronously
+    (let ((op (pcase view
+                ('workspaces 'workspace-list)
+                ('providers 'provider-list)
+                ('contexts 'context-list)
+                ('snapshots 'snapshot-list))))
+      (cond
+       ((not (devsy-backend-available-p bk))
+        (setq devsy-ui--refreshing-p nil
+              devsy-ui--items nil
+              tabulated-list-entries nil)
+        (tabulated-list-print t)
+        (devsy-ui--update-header-line))
+       ((and (eq view 'snapshots) (not (devsy-backend-supports-p bk 'snapshot)))
+        (setq devsy-ui--refreshing-p nil
+              devsy-ui--items nil
+              tabulated-list-entries nil)
+        (tabulated-list-print t)
+        (devsy-ui--update-header-line)
+        (message "Snapshots are only supported on the `devsy' backend"))
+       (t
+        (devsy-backend-run-async-capture
+         bk (devsy-backend-build-args bk op)
+         (lambda (code stdout _stderr)
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (when (and (= devsy-ui--refresh-gen gen) (eq devsy-ui--view view))
+                 (let ((items (when (zerop code)
+                                (pcase view
+                                  ('workspaces
+                                   (let ((ws (devsy-backend-parse-workspaces bk stdout)))
+                                     (puthash bk (cons (float-time) ws) devsy-backend--workspace-cache)
+                                     ws))
+                                  ('providers (devsy-backend-parse-providers bk stdout))
+                                  ('contexts (devsy-backend-parse-contexts bk stdout))
+                                  ('snapshots (devsy-backend-parse-snapshots bk stdout))))))
+                   (setq devsy-ui--refreshing-p nil
+                         devsy-ui--items items
+                         tabulated-list-entries (devsy-ui--format-rows-for-view view items))
+                   (tabulated-list-print t)
+                   (devsy-ui--update-header-line))))))))))))
+
 (defun devsy-ui-refresh ()
-  "Refresh the current `*devsy*' dashboard view."
+  "Refresh the current `*devsy*' dashboard view synchronously."
   (interactive)
   (devsy-backend-clear-cache)
   (devsy-ui--refresh-header-metadata)
+  (setq devsy-ui--refreshing-p nil)
   (setq tabulated-list-format (devsy-ui--columns-for-view devsy-ui--view))
   (setq tabulated-list-entries (devsy-ui--entries-for-view devsy-ui--view))
   (tabulated-list-init-header)
@@ -335,10 +474,12 @@ with the current workspace struct."
   (devsy-ui--update-header-line))
 
 (defun devsy-ui-switch-view (view)
-  "Switch the `*devsy*' dashboard to VIEW."
+  "Switch the `*devsy*' dashboard to VIEW asynchronously."
   (setq devsy-ui--view view)
   (setq devsy-ui--marks nil)
-  (devsy-ui-refresh))
+  (if noninteractive
+      (devsy-ui-refresh)
+    (devsy-ui-refresh-async)))
 
 (defun devsy-ui-view-workspaces ()
   "Switch dashboard to the Workspaces view."
@@ -448,12 +589,13 @@ with the current workspace struct."
     (message "Flagged %d stopped workspace(s) for deletion (press `x' to execute)" count)))
 
 (defun devsy-ui-execute-marked (&optional force remove-volumes)
-  "Execute flagged deletions (`D') and marked stops (`*').
+  "Execute flagged deletions (`D') and marked stops (`*') asynchronously.
 Optional FORCE and REMOVE-VOLUMES pass `--force' and `--remove-volumes'."
   (interactive)
   (let ((bk (devsy-backend-active))
         (to-delete (devsy-ui--flagged-ids ?D))
-        (to-stop (devsy-ui--flagged-ids ?*)))
+        (to-stop (devsy-ui--flagged-ids ?*))
+        (steps nil))
     (when (and (null to-delete) (null to-stop))
       (user-error "No marked or flagged items"))
     (when (and to-delete
@@ -461,26 +603,37 @@ Optional FORCE and REMOVE-VOLUMES pass `--force' and `--remove-volumes'."
                                     (length to-delete) devsy-ui--view
                                     (string-join to-delete ", "))))
       (dolist (id to-delete)
-        (pcase devsy-ui--view
-          ('workspaces
-           (devsy-backend-run-sync
-            bk (devsy-backend-build-args
-                bk 'workspace-delete id
-                (list :force force :remove-volumes remove-volumes))))
-          ('providers
-           (devsy-backend-run-sync bk (devsy-backend-build-args bk 'provider-delete id)))
-          ('contexts
-           (devsy-backend-run-sync bk (devsy-backend-build-args bk 'context-delete id)))
-          ('snapshots
-           (devsy-backend-run-sync bk (devsy-backend-build-args bk 'snapshot-delete id))))
+        (push (list :label (format "delete %s" id)
+                    :args (pcase devsy-ui--view
+                            ('workspaces
+                             (devsy-backend-build-args
+                              bk 'workspace-delete id
+                              (list :force force :remove-volumes remove-volumes)))
+                            ('providers (devsy-backend-build-args bk 'provider-delete id))
+                            ('contexts (devsy-backend-build-args bk 'context-delete id))
+                            ('snapshots (devsy-backend-build-args bk 'snapshot-delete id)))
+                    :allow-fail t)
+              steps)
         (devsy-ui--set-mark id nil)))
     (when (and to-stop (eq devsy-ui--view 'workspaces)
                (yes-or-no-p (format "Stop %d workspace(s) (%s)? "
                                     (length to-stop) (string-join to-stop ", "))))
       (dolist (id to-stop)
-        (devsy-backend-run-sync bk (devsy-backend-build-args bk 'workspace-stop id))
+        (push (list :label (format "stop %s" id)
+                    :args (devsy-backend-build-args bk 'workspace-stop id)
+                    :allow-fail t)
+              steps)
         (devsy-ui--set-mark id nil)))
-    (devsy-ui-refresh)))
+    (when steps
+      (devsy-ui--redraw-marks)
+      (message "Running %d bulk action(s) in background..." (length steps))
+      (devsy-backend-run-async-chain
+       bk (nreverse steps) "*devsy-bulk*"
+       (lambda (_ok _out)
+         (when-let* ((buf (get-buffer devsy-ui-buffer-name)))
+           (with-current-buffer buf
+             (if noninteractive (devsy-ui-refresh) (devsy-ui-refresh-async))))
+         (message "Finished bulk action(s)"))))))
 
 ;;;; Primary Row Actions
 
@@ -870,7 +1023,7 @@ Prompts the user to choose `abort', `rebase', or `branch' if behind > 0."
           choice)))))
 
 (defun devsy-ui--migrate-execute ()
-  "Execute A -> B workspace migration with sync and confirmed cleanup."
+  "Execute A -> B workspace migration asynchronously with confirmed cleanup."
   (interactive)
   (let* ((args (transient-args 'devsy-migrate-transient))
          (ws (devsy-ui--require-workspace))
@@ -884,35 +1037,43 @@ Prompts the user to choose `abort', `rebase', or `branch' if behind > 0."
          (strategy (intern (or (transient-arg-value "--strategy=" args) "auto")))
          (remove-vols (member "--remove-volumes" args))
          (clean-snap (member "--cleanup-snapshot" args))
-         (allow-dirty (devsy-ui--confirm-git-sync-clean ws strategy))
-         (on-behind (devsy-ui--resolve-git-behind ws strategy)))
+         (on-behind (progn
+                      (devsy-ui--confirm-git-sync-clean ws strategy)
+                      (devsy-ui--resolve-git-behind ws strategy))))
     (when (string-empty-p target)
       (user-error "Target provider cannot be empty"))
-    ;; Step 1: Migrate while keeping source intact until user confirms cleanup
-    (let* ((res (devsy-backend-migrate-workspace
-                 ws target
-                 :strategy strategy
-                 :source-action 'keep
-                 :allow-dirty allow-dirty
-                 :on-behind on-behind))
-           (snap-id (plist-get res :snapshot-id))
-           (used (plist-get res :strategy)))
-      (message "Migrated `%s' -> `%s' via %s" (devsy-workspace-id ws) target used)
-      ;; Step 2: Explicit user confirmation before old workspace & residual cleanup
-      (when (yes-or-no-p
-             (format "Clean up old workspace `%s' on `%s' (volumes=%s%s) and TRAMP cache? "
-                     (devsy-workspace-id ws)
-                     (devsy-workspace-provider ws)
-                     (if remove-vols "yes" "no")
-                     (if (and clean-snap snap-id)
-                         (format ", snapshot=%s" snap-id)
-                       "")))
-        (devsy-backend-cleanup-workspace
-         ws remove-vols (and clean-snap snap-id))
-        (devsy-tramp-cleanup-workspace ws)
-        (message "Cleaned up old workspace `%s' and residual artifacts"
-                 (devsy-workspace-id ws))))
-    (when (derived-mode-p 'devsy-mode) (devsy-ui-refresh))))
+    (message "Migrating `%s' -> `%s' in background (non-blocking)..."
+             (devsy-workspace-id ws) target)
+    (devsy-backend-migrate-workspace-async
+     ws target
+     :strategy strategy
+     :on-behind on-behind
+     :callback
+     (lambda (ok res)
+       (if (not ok)
+           (message "Migration of `%s' -> `%s' failed; see *devsy-migrate:%s*"
+                    (devsy-workspace-id ws) target (devsy-workspace-id ws))
+         (let ((snap-id (plist-get res :snapshot-id))
+               (used (plist-get res :strategy)))
+           (message "Migrated `%s' -> `%s' via %s" (devsy-workspace-id ws) target used)
+           (when (yes-or-no-p
+                  (format "Clean up old workspace `%s' on `%s' (volumes=%s%s) and TRAMP cache? "
+                          (devsy-workspace-id ws)
+                          (devsy-workspace-provider ws)
+                          (if remove-vols "yes" "no")
+                          (if (and clean-snap snap-id)
+                              (format ", snapshot=%s" snap-id)
+                            "")))
+             (devsy-tramp-cleanup-workspace ws)
+             (devsy-backend-cleanup-workspace-async
+              ws remove-vols (and clean-snap snap-id)
+              (lambda (_ok2)
+                (when-let* ((buf (get-buffer devsy-ui-buffer-name)))
+                  (with-current-buffer buf (devsy-ui-refresh-async)))
+                (message "Cleaned up old workspace `%s' and residual artifacts"
+                         (devsy-workspace-id ws)))))
+           (when-let* ((buf (get-buffer devsy-ui-buffer-name)))
+             (with-current-buffer buf (devsy-ui-refresh-async)))))))))
 
 (transient-define-prefix devsy-migrate-transient ()
   "Migrate a workspace from Provider A to Provider B with sync & cleanup."
@@ -927,7 +1088,7 @@ Prompts the user to choose `abort', `rebase', or `branch' if behind > 0."
    ("M" "Migrate workspace (A -> B)" devsy-ui--migrate-execute)])
 
 (defun devsy-ui--copy-execute ()
-  "Execute workspace copy using active Transient arguments (source kept intact)."
+  "Execute workspace copy asynchronously (source kept intact)."
   (interactive)
   (let* ((args (transient-args 'devsy-copy-transient))
          (ws (devsy-ui--require-workspace))
@@ -944,18 +1105,24 @@ Prompts the user to choose `abort', `rebase', or `branch' if behind > 0."
          (new-id (read-string "New workspace ID: " default-new-id))
          (strategy (intern (or (transient-arg-value "--strategy=" args) "auto")))
          (clean-snap (member "--cleanup-snapshot" args))
-         (allow-dirty (devsy-ui--confirm-git-sync-clean ws strategy))
-         (on-behind (devsy-ui--resolve-git-behind ws strategy))
-         (res (devsy-backend-copy-workspace
-               ws new-id
-               :target-provider target-prov
-               :strategy strategy
-               :cleanup-snapshot clean-snap
-               :allow-dirty allow-dirty
-               :on-behind on-behind)))
-    (when (derived-mode-p 'devsy-mode) (devsy-ui-refresh))
-    (message "Copied `%s' -> `%s' on `%s' via %s (source kept intact)"
-             src-id (plist-get res :target-id) target-prov (plist-get res :strategy))))
+         (on-behind (progn
+                      (devsy-ui--confirm-git-sync-clean ws strategy)
+                      (devsy-ui--resolve-git-behind ws strategy))))
+    (message "Copying `%s' -> `%s' on `%s' in background..." src-id new-id target-prov)
+    (devsy-backend-copy-workspace-async
+     ws new-id
+     :target-provider target-prov
+     :strategy strategy
+     :cleanup-snapshot clean-snap
+     :on-behind on-behind
+     :callback
+     (lambda (ok res)
+       (if (not ok)
+           (message "Copy of `%s' failed; see *devsy-migrate:%s*" src-id src-id)
+         (when-let* ((buf (get-buffer devsy-ui-buffer-name)))
+           (with-current-buffer buf (devsy-ui-refresh-async)))
+         (message "Copied `%s' -> `%s' on `%s' via %s (source kept intact)"
+                  src-id (plist-get res :target-id) target-prov (plist-get res :strategy)))))))
 
 (transient-define-prefix devsy-copy-transient ()
   "Copy/clone a workspace to the same or another provider (keeps source intact)."
@@ -1017,7 +1184,7 @@ Prompts the user to choose `abort', `rebase', or `branch' if behind > 0."
     ("i" "Describe / Options" devsy-ui-describe-at-point)
     ("O" "Set provider/ctx option" devsy-ui-set-option)
     ("!" "Run custom action/CLI" devsy-ui-run-custom-command)
-    ("g" "Refresh" devsy-ui-refresh)]
+    ("g" "Refresh" devsy-ui-refresh-async)]
    ["Remote & Migrate"
     ("M" "Migrate (A -> B)..." devsy-migrate-transient)
     ("Y" "Copy / Clone..." devsy-copy-transient)
@@ -1078,7 +1245,7 @@ Prompts the user to choose `abort', `rebase', or `branch' if behind > 0."
   "3" #'devsy-ui-view-contexts
   "4" #'devsy-ui-view-snapshots
   "TAB" #'devsy-ui-next-view
-  "g" #'devsy-ui-refresh
+  "g" #'devsy-ui-refresh-async
   "?" #'devsy-dispatch
   "q" #'quit-window)
 

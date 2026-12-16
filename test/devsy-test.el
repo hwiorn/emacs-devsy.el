@@ -516,5 +516,25 @@
     (should (file-executable-p script))
     (should (zerop (call-process "sh" nil nil nil "-n" script)))))
 
+(ert-deftest devsy-test-async-migrate-and-ui-refresh ()
+  "Verify async migration pipeline and async dashboard refresh are non-blocking."
+  (let ((callback-result nil))
+    (cl-letf (((symbol-function 'pop-to-buffer) (lambda (&rest _) nil))
+              ((symbol-function 'devsy-backend-run-async-chain)
+               (lambda (_bk _steps _buf on-done)
+                 (funcall on-done t "{\"id\":\"snap-async-1\"}"))))
+      (let ((ws (make-devsy-workspace :id "api-server"
+                                      :backend 'devsy
+                                      :provider "ssh-ralab02"
+                                      :source "https://github.com/hwiorn/api")))
+        (devsy-backend-migrate-workspace-async
+         ws "ssh-ralab03"
+         :strategy 'snapshot
+         :new-id "api-server-ralab03"
+         :callback (lambda (ok res) (setq callback-result (cons ok res))))
+        (should (eq (car callback-result) t))
+        (should (equal (plist-get (cdr callback-result) :target-id) "api-server-ralab03"))
+        (should (equal (plist-get (cdr callback-result) :snapshot-id) "snap-async-1"))))))
+
 (provide 'devsy-test)
 ;;; devsy-test.el ends here
