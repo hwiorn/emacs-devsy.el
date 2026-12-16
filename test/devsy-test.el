@@ -493,5 +493,12 @@
             (should (cl-some (lambda (a) (cl-some (lambda (s) (string-match-p "git checkout -B" s)) a))
                              ordered))))))))
 
+(ert-deftest devsy-test-sync-output-has-no-sentinel-noise ()
+  "Verify `devsy-backend-run-sync' returns clean stdout without sentinel text."
+  (let* ((devsy-executable "sh")
+         (out (devsy-backend-run-sync 'devsy '("-c" "printf '{\"ok\":true}'") nil 2.0)))
+    (should (equal out "{\"ok\":true}"))
+    (should (alist-get 'ok (devsy-backend--safe-json-parse out)))))
+
 (provide 'devsy-test)
 ;;; devsy-test.el ends here
