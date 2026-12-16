@@ -836,6 +836,19 @@ With prefix arg RECREATE, pass `--recreate' to rebuild the container."
   ["Actions"
    ("u" "Create / Up workspace" devsy-ui--up-execute)])
 
+(defun devsy-ui--confirm-git-sync-clean (workspace strategy)
+  "When STRATEGY is `git-sync', check WORKSPACE for uncommitted changes.
+Warns and prompts the user; aborts with `user-error' unless confirmed.
+Returns non-nil if dirty state was explicitly approved."
+  (when (eq strategy 'git-sync)
+    (when-let* ((dirty (devsy-backend-workspace-dirty-status workspace)))
+      (unless (yes-or-no-p
+               (format "WARNING: `%s' has uncommitted changes:\n%s\nUncommitted files will NOT be pushed. Continue anyway? "
+                       (devsy-workspace-id workspace) dirty))
+        (user-error "Aborted git-sync due to uncommitted changes in `%s'"
+                    (devsy-workspace-id workspace)))
+      t)))
+
 (defun devsy-ui--migrate-execute ()
   "Execute A -> B workspace migration with sync and confirmed cleanup."
   (interactive)
@@ -850,14 +863,16 @@ With prefix arg RECREATE, pass `--recreate' to rebuild the container."
                                   provs nil nil))
          (strategy (intern (or (transient-arg-value "--strategy=" args) "auto")))
          (remove-vols (member "--remove-volumes" args))
-         (clean-snap (member "--cleanup-snapshot" args)))
+         (clean-snap (member "--cleanup-snapshot" args))
+         (allow-dirty (devsy-ui--confirm-git-sync-clean ws strategy)))
     (when (string-empty-p target)
       (user-error "Target provider cannot be empty"))
     ;; Step 1: Migrate while keeping source intact until user confirms cleanup
     (let* ((res (devsy-backend-migrate-workspace
                  ws target
                  :strategy strategy
-                 :source-action 'keep))
+                 :source-action 'keep
+                 :allow-dirty allow-dirty))
            (snap-id (plist-get res :snapshot-id))
            (used (plist-get res :strategy)))
       (message "Migrated `%s' -> `%s' via %s" (devsy-workspace-id ws) target used)
@@ -907,11 +922,13 @@ With prefix arg RECREATE, pass `--recreate' to rebuild the container."
          (new-id (read-string "New workspace ID: " default-new-id))
          (strategy (intern (or (transient-arg-value "--strategy=" args) "auto")))
          (clean-snap (member "--cleanup-snapshot" args))
+         (allow-dirty (devsy-ui--confirm-git-sync-clean ws strategy))
          (res (devsy-backend-copy-workspace
                ws new-id
                :target-provider target-prov
                :strategy strategy
-               :cleanup-snapshot clean-snap)))
+               :cleanup-snapshot clean-snap
+               :allow-dirty allow-dirty)))
     (when (derived-mode-p 'devsy-mode) (devsy-ui-refresh))
     (message "Copied `%s' -> `%s' on `%s' via %s (source kept intact)"
              src-id (plist-get res :target-id) target-prov (plist-get res :strategy))))

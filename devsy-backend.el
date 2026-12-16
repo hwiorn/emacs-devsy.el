@@ -695,11 +695,25 @@ the temporary migration snapshot.  Clears TRAMP connection caches."
     (devsy-backend-clear-cache)
     t))
 
+(defun devsy-backend-workspace-dirty-status (workspace)
+  "Return trimmed `git status --porcelain' output for WORKSPACE, or nil if clean."
+  (let* ((bk (devsy-workspace-backend workspace))
+         (ws-id (devsy-workspace-id workspace))
+         (folder (devsy-workspace-folder workspace))
+         (dir (if (and folder (not (string-empty-p folder))) folder "/workspaces"))
+         (cmd (format "cd %s && git status --porcelain" (shell-quote-argument dir)))
+         (out (devsy-backend-run-sync
+               bk (devsy-backend-build-args bk 'workspace-exec ws-id (list "sh" "-c" cmd)) t))
+         (trimmed (and (stringp out) (string-trim out))))
+    (when (and trimmed (not (string-empty-p trimmed)))
+      trimmed)))
+
 (cl-defun devsy-backend-migrate-workspace (workspace target-provider
                                                      &key (strategy 'auto)
                                                      (source-action 'stop)
                                                      (remove-volumes nil)
                                                      (cleanup-snapshot nil)
+                                                     (allow-dirty nil)
                                                      new-id)
   "Migrate WORKSPACE from its current provider to TARGET-PROVIDER (A -> B).
 STRATEGY can be:
@@ -727,6 +741,10 @@ Returns a plist `(:target-id ID :snapshot-id SNAP :strategy USED)'."
      ((eq strategy 'git-sync)
       (when (string-empty-p source)
         (user-error "Workspace `%s' has no git source for git-sync migration" ws-id))
+      (unless allow-dirty
+        (when-let* ((dirty (devsy-backend-workspace-dirty-status workspace)))
+          (user-error "Aborted git-sync: workspace `%s' has uncommitted changes:\n%s\nCommit first, use `snapshot' strategy, or explicitly confirm to continue"
+                      ws-id dirty)))
       (let ((push-cmd (format "cd %s && git push"
                               (shell-quote-argument
                                (if (and folder (not (string-empty-p folder)))
@@ -796,13 +814,15 @@ Returns a plist `(:target-id ID :snapshot-id SNAP :strategy USED)'."
 (cl-defun devsy-backend-copy-workspace (workspace new-id
                                                   &key target-provider
                                                   (strategy 'auto)
-                                                  (cleanup-snapshot nil))
+                                                  (cleanup-snapshot nil)
+                                                  (allow-dirty nil))
   "Copy WORKSPACE into a new workspace NEW-ID without modifying the source.
 TARGET-PROVIDER defaults to WORKSPACE's current provider (enabling
 same-server cloning as well as cross-provider copying).
 STRATEGY supports `auto', `snapshot', `git-sync', and `recreate'.
 When CLEANUP-SNAPSHOT is non-nil, delete any temporary snapshot after
-restore.  The source workspace is always kept intact."
+restore.  When ALLOW-DIRTY is nil, `git-sync' aborts on uncommitted
+changes.  The source workspace is always kept intact."
   (let ((dest-provider (or (and target-provider (not (string-empty-p target-provider))
                                 target-provider)
                            (devsy-workspace-provider workspace))))
@@ -815,6 +835,7 @@ restore.  The source workspace is always kept intact."
      :strategy strategy
      :source-action 'keep
      :cleanup-snapshot cleanup-snapshot
+     :allow-dirty allow-dirty
      :new-id new-id)))
 
 (provide 'devsy-backend)

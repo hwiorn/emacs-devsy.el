@@ -341,7 +341,9 @@
     (cl-letf (((symbol-function 'devsy-backend-run-sync)
                (lambda (backend args &optional _allow _timeout)
                  (push (cons backend args) cmds)
-                 "{\"status\":\"ok\"}")))
+                 (if (cl-some (lambda (a) (string-match-p "git status" a)) args)
+                     ""
+                   "{\"status\":\"ok\"}"))))
       (let* ((ws (make-devsy-workspace :id "api-server"
                                        :backend 'devsy
                                        :provider "ssh-prod-a"
@@ -411,6 +413,26 @@
           (should-not (cl-some (lambda (c) (and (member "workspace" (cdr c))
                                                 (member "delete" (cdr c))))
                                ordered)))))))
+
+(ert-deftest devsy-test-git-sync-aborts-on-uncommitted-changes ()
+  "Verify `git-sync' aborts with warning when uncommitted changes exist."
+  (let ((push-called nil))
+    (cl-letf (((symbol-function 'devsy-backend-run-sync)
+               (lambda (_backend args &optional _allow _timeout)
+                 (when (cl-some (lambda (a) (string-match-p "git push" a)) args)
+                   (setq push-called t))
+                 (if (cl-some (lambda (a) (string-match-p "git status" a)) args)
+                     " M src/main.go\n?? notes.txt\n"
+                   ""))))
+      (let ((ws (make-devsy-workspace :id "api-server"
+                                      :backend 'devsy
+                                      :provider "ssh-prod-a"
+                                      :source "https://github.com/hwiorn/api"
+                                      :folder "/workspaces/api")))
+        (should-error
+         (devsy-backend-migrate-workspace ws "ssh-gpu-b" :strategy 'git-sync)
+         :type 'user-error)
+        (should-not push-called)))))
 
 (provide 'devsy-test)
 ;;; devsy-test.el ends here
