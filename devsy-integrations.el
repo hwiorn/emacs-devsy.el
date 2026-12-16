@@ -104,7 +104,11 @@
     "K" #'devsy-cleanup-transient
     "M" #'devsy-migrate-transient
     "S" #'devsy-ui-create-snapshot-at-point
-    "R" #'devsy-ui-restore-snapshot-at-point
+    "R" #'devsy-ui-rebuild-at-point
+    "F" #'devsy-ui-forward-port-at-point
+    "N" #'devsy-ui-rename-at-point
+    "O" #'devsy-ui-set-option
+    "!" #'devsy-ui-run-custom-command
     "P" #'devsy-ui-switch-provider
     "C" #'devsy-ui-switch-context
     "T" #'devsy-ui-switch-transport

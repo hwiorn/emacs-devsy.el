@@ -35,6 +35,15 @@ Automatically hidden while a Transient menu is open."
   :type 'boolean
   :group 'devsy)
 
+(defcustom devsy-custom-actions nil
+  "Alist of user-defined custom actions `(LABEL . ARGS-OR-FN)'.
+Each entry maps a label string to either a list of CLI argument strings
+(with `%w' replaced by the workspace ID at point) or a function called
+with the current workspace struct."
+  :type '(alist :key-type string
+                :value-type (choice (repeat string) function))
+  :group 'devsy)
+
 (defface devsy-status-running
   '((t :inherit success :weight bold))
   "Face for running workspaces."
@@ -541,6 +550,97 @@ Optional FORCE and REMOVE-VOLUMES pass `--force' and `--remove-volumes'."
          (with-current-buffer buf (devsy-ui-refresh)))))
     (message "Stopping workspace `%s'..." (devsy-workspace-id ws))))
 
+(defun devsy-ui-start-at-point (&optional recreate)
+  "Start or resume the workspace at point.
+With prefix arg RECREATE, pass `--recreate' to rebuild the container."
+  (interactive "P")
+  (let* ((ws (devsy-ui--require-workspace))
+         (bk (devsy-workspace-backend ws))
+         (id (devsy-workspace-id ws)))
+    (devsy-backend-run-async
+     bk (devsy-backend-build-args bk 'workspace-up id
+                                  (list :ide "none" :recreate (and recreate t)))
+     "*devsy-output*"
+     (lambda (_code _buf)
+       (when-let* ((buf (get-buffer devsy-ui-buffer-name)))
+         (with-current-buffer buf (devsy-ui-refresh)))))
+    (pop-to-buffer "*devsy-output*")
+    (message "%s workspace `%s'..." (if recreate "Rebuilding" "Starting") id)))
+
+(defun devsy-ui-rebuild-at-point ()
+  "Rebuild workspace at point (`--recreate') or restore snapshot."
+  (interactive)
+  (if (eq devsy-ui--view 'snapshots)
+      (devsy-ui-restore-snapshot-at-point)
+    (devsy-ui-start-at-point t)))
+
+(defun devsy-ui-rename-at-point (new-name)
+  "Rename the workspace at point to NEW-NAME (`devsy' backend)."
+  (interactive
+   (let ((ws (devsy-ui--require-workspace)))
+     (list (read-string (format "Rename workspace `%s' to: " (devsy-workspace-id ws))))))
+  (let* ((ws (devsy-ui--require-workspace))
+         (bk (devsy-workspace-backend ws)))
+    (unless (eq bk 'devsy)
+      (user-error "Workspace rename requires the `devsy' backend"))
+    (devsy-backend-run-sync bk (devsy-backend-build-args bk 'workspace-rename (devsy-workspace-id ws) new-name))
+    (devsy-backend-clear-cache)
+    (devsy-ui-refresh)
+    (message "Renamed `%s' -> `%s'" (devsy-workspace-id ws) new-name)))
+
+(defun devsy-ui-forward-port-at-point (spec)
+  "Forward port SPEC (e.g. `8080:8080') for the workspace at point."
+  (interactive "sPort forward spec (local:remote, e.g. 8080:8080): ")
+  (let* ((ws (devsy-ui--require-workspace))
+         (bk (devsy-workspace-backend ws))
+         (buf-name (format "*devsy-port:%s:%s*" (devsy-workspace-id ws) spec)))
+    (devsy-backend-run-async
+     bk (devsy-backend-build-args bk 'workspace-forward-port (devsy-workspace-id ws) spec)
+     buf-name)
+    (message "Forwarding %s for `%s' (see %s)" spec (devsy-workspace-id ws) buf-name)))
+
+(defun devsy-ui-set-option (key value)
+  "Set provider or context option KEY=VALUE on the item at point."
+  (interactive "sOption key (e.g. HOST, DOCKER_PATH): \nsOption value: ")
+  (let ((bk (devsy-backend-active))
+        (id (tabulated-list-get-id)))
+    (unless id (user-error "No item at point"))
+    (pcase devsy-ui--view
+      ('providers
+       (devsy-backend-run-sync bk (devsy-backend-build-args bk 'provider-set-option id key value))
+       (message "Set provider `%s' option %s=%s" id key value))
+      ('contexts
+       (devsy-backend-run-sync bk (devsy-backend-build-args bk 'context-set-option id key value))
+       (message "Set context `%s' option %s=%s" id key value))
+      (_ (user-error "Switch to Providers (`2') or Contexts (`3') view to set options")))
+    (devsy-ui-refresh)))
+
+(defun devsy-ui-run-custom-command ()
+  "Run a custom `devsy-custom-actions' entry or arbitrary backend CLI args."
+  (interactive)
+  (let* ((bk (devsy-backend-active))
+         (ws (and (eq devsy-ui--view 'workspaces) (devsy-ui--current-item)))
+         (labels (mapcar #'car devsy-custom-actions))
+         (choice (if labels
+                     (completing-read "Custom action (or type raw CLI args): " labels nil nil)
+                   (read-string (format "%s args: " bk))))
+         (entry (assoc choice devsy-custom-actions)))
+    (cond
+     ((and entry (functionp (cdr entry)))
+      (funcall (cdr entry) ws))
+     ((and entry (listp (cdr entry)))
+      (let ((args (mapcar (lambda (a)
+                            (if (and ws (string= a "%w"))
+                                (devsy-workspace-id ws)
+                              a))
+                          (cdr entry))))
+        (devsy-backend-run-async bk args "*devsy-custom*")
+        (pop-to-buffer "*devsy-custom*")))
+     (t
+      (let ((args (split-string-and-unquote choice)))
+        (devsy-backend-run-async bk args "*devsy-custom*")
+        (pop-to-buffer "*devsy-custom*"))))))
+
 (defun devsy-ui-logs-at-point ()
   "Display logs for the workspace at point."
   (interactive)
@@ -553,17 +653,31 @@ Optional FORCE and REMOVE-VOLUMES pass `--force' and `--remove-volumes'."
     (pop-to-buffer buf-name)))
 
 (defun devsy-ui-describe-at-point ()
-  "Inspect JSON metadata for the workspace at point."
+  "Inspect JSON metadata for the item at point across all views."
   (interactive)
-  (let* ((ws (devsy-ui--require-workspace))
-         (bk (devsy-workspace-backend ws))
-         (out (devsy-backend-run-sync
-               bk (devsy-backend-build-args bk 'workspace-describe (devsy-workspace-id ws))))
-         (buf (get-buffer-create (format "*devsy-describe:%s*" (devsy-workspace-id ws)))))
+  (let* ((bk (devsy-backend-active))
+         (id (tabulated-list-get-id))
+         (out (pcase devsy-ui--view
+                ('workspaces
+                 (let ((ws (devsy-ui--require-workspace)))
+                   (devsy-backend-run-sync
+                    (devsy-workspace-backend ws)
+                    (devsy-backend-build-args (devsy-workspace-backend ws) 'workspace-describe (devsy-workspace-id ws)))))
+                ('providers
+                 (unless id (user-error "No provider at point"))
+                 (devsy-backend-run-sync bk (devsy-backend-build-args bk 'provider-get id)))
+                ('contexts
+                 (unless id (user-error "No context at point"))
+                 (devsy-backend-run-sync bk (devsy-backend-build-args bk 'context-get id)))
+                ('snapshots
+                 (let ((item (devsy-ui--current-item)))
+                   (unless item (user-error "No snapshot at point"))
+                   (json-encode (devsy-snapshot-raw item))))))
+         (buf (get-buffer-create (format "*devsy-describe:%s*" (or id devsy-ui--view)))))
     (with-current-buffer buf
       (let ((inhibit-read-only t))
         (erase-buffer)
-        (insert out)
+        (insert (or out ""))
         (when (fboundp 'json-pretty-print-buffer)
           (ignore-errors (json-pretty-print-buffer)))
         (goto-char (point-min))
@@ -799,9 +913,14 @@ Optional FORCE and REMOVE-VOLUMES pass `--force' and `--remove-volumes'."
     ("+" "Create / Up..." devsy-up-transient)
     ("D" "devcontainer.json..." devsy-devcontainer-transient)
     ("s" "Stop workspace" devsy-ui-stop-at-point)
+    ("R" "Rebuild / Restore" devsy-ui-rebuild-at-point)
+    ("F" "Forward port (-L)" devsy-ui-forward-port-at-point)
+    ("N" "Rename workspace" devsy-ui-rename-at-point)
     ("l" "Logs (follow)" devsy-ui-logs-at-point)
     ("e" "Exec command" devsy-ui-exec-at-point)
-    ("i" "Describe (JSON)" devsy-ui-describe-at-point)
+    ("i" "Describe / Options" devsy-ui-describe-at-point)
+    ("O" "Set provider/ctx option" devsy-ui-set-option)
+    ("!" "Run custom action/CLI" devsy-ui-run-custom-command)
     ("g" "Refresh" devsy-ui-refresh)]
    ["Remote & Migrate"
     ("M" "Migrate (A -> B)..." devsy-migrate-transient)
@@ -847,7 +966,11 @@ Optional FORCE and REMOVE-VOLUMES pass `--force' and `--remove-volumes'."
   "K" #'devsy-cleanup-transient
   "M" #'devsy-migrate-transient
   "S" #'devsy-ui-create-snapshot-at-point
-  "R" #'devsy-ui-restore-snapshot-at-point
+  "R" #'devsy-ui-rebuild-at-point
+  "F" #'devsy-ui-forward-port-at-point
+  "N" #'devsy-ui-rename-at-point
+  "O" #'devsy-ui-set-option
+  "!" #'devsy-ui-run-custom-command
   "P" #'devsy-ui-switch-provider
   "C" #'devsy-ui-switch-context
   "T" #'devsy-ui-switch-transport
