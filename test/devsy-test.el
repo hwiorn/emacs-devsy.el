@@ -509,10 +509,12 @@
                              :secret (lambda () "s3cr3t")))))))
     (should (equal (devsy-auth-lookup-password "ralab03.rapeech.intra" "gglee") "s3cr3t")))
   (let* ((devsy-auth-use-askpass t)
+         (script (devsy-auth-ensure-askpass-script))
          (env (devsy-auth-process-environment '("PATH=/usr/bin"))))
     (should (cl-some (lambda (e) (string-prefix-p "SSH_ASKPASS=" e)) env))
     (should (member "SSH_ASKPASS_REQUIRE=force" env))
-    (should (file-executable-p (devsy-auth-ensure-askpass-script)))))
+    (should (file-executable-p script))
+    (should (zerop (call-process "sh" nil nil nil "-n" script)))))
 
 (provide 'devsy-test)
 ;;; devsy-test.el ends here
