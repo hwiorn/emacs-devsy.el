@@ -265,6 +265,7 @@
                 devsy-embark-stop
                 devsy-embark-delete
                 devsy-embark-migrate
+                devsy-embark-copy-workspace
                 devsy-embark-use-provider))
     (should (commandp fn))))
 
@@ -379,6 +380,37 @@
      (devsy-backend-run-sync 'devsy '("5") nil 0.2)
      :type 'user-error)
     (should (< (- (float-time) start) 2.0))))
+
+(ert-deftest devsy-test-copy-workspace-keeps-source-intact ()
+  "Verify workspace copy supports same/cross-provider clone without stopping/deleting source."
+  (let ((cmds '()))
+    (cl-letf (((symbol-function 'devsy-backend-run-sync)
+               (lambda (backend args &optional _allow _timeout)
+                 (push (cons backend args) cmds)
+                 "{\"id\":\"snap-copy-1\"}")))
+      (let* ((ws (make-devsy-workspace :id "api-server"
+                                       :backend 'devsy
+                                       :provider "ssh-prod-a"
+                                       :source "https://github.com/hwiorn/api"))
+             (res (devsy-backend-copy-workspace ws "api-server-copy"
+                                                :strategy 'snapshot
+                                                :cleanup-snapshot t)))
+        (should (equal (plist-get res :target-id) "api-server-copy"))
+        (should (eq (plist-get res :strategy) 'snapshot))
+        (let ((ordered (nreverse cmds)))
+          ;; Restores to same provider with new workspace-id
+          (should (cl-some (lambda (c) (and (member "restore" (cdr c))
+                                            (member "ssh-prod-a" (cdr c))
+                                            (member "api-server-copy" (cdr c))))
+                           ordered))
+          ;; Cleans up temp snapshot, NEVER stops or deletes source workspace
+          (should (cl-some (lambda (c) (and (member "snapshot" (cdr c))
+                                            (member "snap-copy-1" (cdr c))))
+                           ordered))
+          (should-not (cl-some (lambda (c) (member "stop" (cdr c))) ordered))
+          (should-not (cl-some (lambda (c) (and (member "workspace" (cdr c))
+                                                (member "delete" (cdr c))))
+                               ordered)))))))
 
 (provide 'devsy-test)
 ;;; devsy-test.el ends here

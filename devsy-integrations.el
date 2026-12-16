@@ -103,6 +103,7 @@
     "x" #'devsy-ui-execute-marked
     "K" #'devsy-cleanup-transient
     "M" #'devsy-migrate-transient
+    "Y" #'devsy-copy-transient
     "S" #'devsy-ui-create-snapshot-at-point
     "R" #'devsy-ui-rebuild-at-point
     "F" #'devsy-ui-forward-port-at-point
@@ -188,6 +189,17 @@
     (devsy-backend-migrate-workspace ws target :strategy 'auto :source-action 'stop)
     (message "Migrated `%s' -> `%s'" id target)))
 
+(defun devsy-embark-copy-workspace (id)
+  "Embark action: copy workspace ID to a new ID (keeping source intact)."
+  (interactive "sWorkspace: ")
+  (let* ((ws (devsy-integrations--workspace-by-id id))
+         (target (devsy-integrations-read-provider
+                  (format "Copy `%s' -> target provider: " id)
+                  (devsy-workspace-backend ws)))
+         (new-id (read-string "New workspace ID: " (format "%s-copy" id))))
+    (devsy-backend-copy-workspace ws new-id :target-provider target :strategy 'auto)
+    (message "Copied `%s' -> `%s' on `%s'" id new-id target)))
+
 (defun devsy-embark-use-provider (provider-name)
   "Embark action: switch active provider to PROVIDER-NAME."
   (interactive "sProvider: ")
@@ -203,6 +215,7 @@
   "w" #'devsy-embark-copy-path
   "s" #'devsy-embark-stop
   "M" #'devsy-embark-migrate
+  "Y" #'devsy-embark-copy-workspace
   "d" #'devsy-embark-delete)
 
 (defvar-keymap devsy-embark-provider-map

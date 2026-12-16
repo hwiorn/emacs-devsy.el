@@ -134,6 +134,28 @@ Asks explicit confirmation before removing the old workspace and residuals."
                (devsy-workspace-id ws)))))
 
 ;;;###autoload
+(defun devsy-copy-workspace ()
+  "Copy a workspace to the same or another provider without touching the source."
+  (interactive)
+  (let* ((ws (devsy-integrations-read-workspace "Workspace to copy: "))
+         (src-id (devsy-workspace-id ws))
+         (src-prov (devsy-workspace-provider ws))
+         (target (devsy-integrations-read-provider
+                  (format "Target provider for copy of `%s' (current %s): " src-id src-prov)
+                  (devsy-workspace-backend ws)))
+         (new-id (read-string "New workspace ID: " (format "%s-copy" src-id)))
+         (strategy (intern (completing-read "Copy strategy: "
+                                            '("auto" "snapshot" "git-sync" "recreate")
+                                            nil t nil nil "auto")))
+         (res (devsy-backend-copy-workspace ws new-id
+                                            :target-provider target
+                                            :strategy strategy)))
+    (message "Copied `%s' -> `%s' on `%s' via %s (source kept intact)"
+             src-id (plist-get res :target-id)
+             (if (string-empty-p target) src-prov target)
+             (plist-get res :strategy))))
+
+;;;###autoload
 (defun devsy-cleanup-workspaces ()
   "Open `*devsy*' and flag all stopped workspaces for cleanup."
   (interactive)

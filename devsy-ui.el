@@ -889,6 +889,43 @@ With prefix arg RECREATE, pass `--recreate' to rebuild the container."
   ["Execute"
    ("M" "Migrate workspace (A -> B)" devsy-ui--migrate-execute)])
 
+(defun devsy-ui--copy-execute ()
+  "Execute workspace copy using active Transient arguments (source kept intact)."
+  (interactive)
+  (let* ((args (transient-args 'devsy-copy-transient))
+         (ws (devsy-ui--require-workspace))
+         (bk (devsy-workspace-backend ws))
+         (src-id (devsy-workspace-id ws))
+         (src-prov (devsy-workspace-provider ws))
+         (provs (mapcar #'devsy-provider-name (devsy-backend-list-providers bk)))
+         (target-prov (completing-read
+                       (format "Copy `%s' to provider (default %s): " src-id src-prov)
+                       provs nil nil nil nil src-prov))
+         (default-new-id (if (string= target-prov src-prov)
+                             (format "%s-copy" src-id)
+                           (format "%s-%s" src-id target-prov)))
+         (new-id (read-string "New workspace ID: " default-new-id))
+         (strategy (intern (or (transient-arg-value "--strategy=" args) "auto")))
+         (clean-snap (member "--cleanup-snapshot" args))
+         (res (devsy-backend-copy-workspace
+               ws new-id
+               :target-provider target-prov
+               :strategy strategy
+               :cleanup-snapshot clean-snap)))
+    (when (derived-mode-p 'devsy-mode) (devsy-ui-refresh))
+    (message "Copied `%s' -> `%s' on `%s' via %s (source kept intact)"
+             src-id (plist-get res :target-id) target-prov (plist-get res :strategy))))
+
+(transient-define-prefix devsy-copy-transient ()
+  "Copy/clone a workspace to the same or another provider (keeps source intact)."
+  ["Copy Strategy"
+   ("-s" "Strategy (auto/snapshot/git-sync/recreate)" "--strategy="
+    :choices ("auto" "snapshot" "git-sync" "recreate")
+    :init-value (lambda (obj) (oset obj value "auto")))
+   ("-c" "Delete temporary copy snapshot after restore" "--cleanup-snapshot")]
+  ["Execute"
+   ("Y" "Copy workspace" devsy-ui--copy-execute)])
+
 (defun devsy-ui--cleanup-execute-flagged ()
   "Execute flagged deletions with Transient cleanup options."
   (interactive)
@@ -942,6 +979,7 @@ With prefix arg RECREATE, pass `--recreate' to rebuild the container."
     ("g" "Refresh" devsy-ui-refresh)]
    ["Remote & Migrate"
     ("M" "Migrate (A -> B)..." devsy-migrate-transient)
+    ("Y" "Copy / Clone..." devsy-copy-transient)
     ("S" "Create snapshot" devsy-ui-create-snapshot-at-point)
     ("P" "Switch provider" devsy-ui-switch-provider)
     ("C" "Switch context" devsy-ui-switch-context)
@@ -983,6 +1021,7 @@ With prefix arg RECREATE, pass `--recreate' to rebuild the container."
   "x" #'devsy-ui-execute-marked
   "K" #'devsy-cleanup-transient
   "M" #'devsy-migrate-transient
+  "Y" #'devsy-copy-transient
   "S" #'devsy-ui-create-snapshot-at-point
   "R" #'devsy-ui-rebuild-at-point
   "F" #'devsy-ui-forward-port-at-point

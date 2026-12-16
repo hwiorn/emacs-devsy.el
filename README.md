@@ -16,9 +16,10 @@ Emacs interface for [devsy](https://devsy.sh) (and legacy [devpod](https://githu
   - Multi-view `tabulated-list-mode` dashboard (`1:Workspaces`, `2:Providers`, `3:Contexts`, `4:Snapshots`).
   - Always-pinned top command bar in the `header-line` that automatically hides while a `transient` menu is open.
   - Dired-style multi-marking (`m`, `d`, `u`, `U`, `K`, `x`) for bulk stop, delete, and volume cleanup.
-- **Remote Switching & A → B Migration**:
+- **Remote Switching, A → B Migration & Workspace Copy**:
   - Switch active providers/contexts immediately (`P`, `C`).
-  - Migrate workspaces from Provider A to Provider B (`M`) via `devsy snapshot create` + `restore --target-provider`, with automatic recreate + source cleanup fallback.
+  - Migrate workspaces from Provider A to Provider B (`M`) via `snapshot` or `git-sync` (push → pull), with confirmed old-workspace/volume/snapshot/TRAMP cleanup.
+  - Copy/clone workspaces (`Y` / `M-x devsy-copy-workspace`) to the same or another provider while keeping the source intact.
 - **`devcontainer.json` Management (`D` / `M-x devsy-devcontainer`)**:
   - Locate, initialize, open, and edit `devcontainer.json` (`image`, `remoteUser`, `postCreateCommand`, `forwardPorts`, `remoteEnv`, `features`) with JSONC comment support and pretty-printed persistence.
   - Apply OCI templates (`devsy template apply`) and check outdated features (`devsy feature outdated`).
@@ -61,7 +62,7 @@ Emacs interface for [devsy](https://devsy.sh) (and legacy [devpod](https://githu
 | `p` / `t` | Open via `project-find-file` / Shell (`vterm`/`eat`/`eshell`) |
 | `+` / `D` | Create / Up workspace / Manage `devcontainer.json` (`transient`) |
 | `s` / `l` / `e` / `i` | Stop / Logs / Exec / Describe JSON |
-| `M` / `S` | Migrate workspace (A → B) / Create snapshot |
+| `M` / `Y` / `S` | Migrate (A → B) / Copy workspace / Create snapshot |
 | `P` / `C` / `T` / `B` | Switch Provider / Context / TRAMP transport / Backend |
 | `m` / `d` / `u` / `U` | Mark `*` / Flag `D` / Unmark / Unmark all |
 | `K` / `x` | Cleanup & Prune menu / Execute marked actions |

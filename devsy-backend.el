@@ -793,5 +793,29 @@ Returns a plist `(:target-id ID :snapshot-id SNAP :strategy USED)'."
     (devsy-backend-clear-cache)
     (list :target-id target-id :snapshot-id created-snap-id :strategy used-strategy)))
 
+(cl-defun devsy-backend-copy-workspace (workspace new-id
+                                                  &key target-provider
+                                                  (strategy 'auto)
+                                                  (cleanup-snapshot nil))
+  "Copy WORKSPACE into a new workspace NEW-ID without modifying the source.
+TARGET-PROVIDER defaults to WORKSPACE's current provider (enabling
+same-server cloning as well as cross-provider copying).
+STRATEGY supports `auto', `snapshot', `git-sync', and `recreate'.
+When CLEANUP-SNAPSHOT is non-nil, delete any temporary snapshot after
+restore.  The source workspace is always kept intact."
+  (let ((dest-provider (or (and target-provider (not (string-empty-p target-provider))
+                                target-provider)
+                           (devsy-workspace-provider workspace))))
+    (when (or (null new-id) (string-empty-p new-id))
+      (user-error "New workspace ID cannot be empty"))
+    (when (string= new-id (devsy-workspace-id workspace))
+      (user-error "New workspace ID must differ from source `%s'" new-id))
+    (devsy-backend-migrate-workspace
+     workspace dest-provider
+     :strategy strategy
+     :source-action 'keep
+     :cleanup-snapshot cleanup-snapshot
+     :new-id new-id)))
+
 (provide 'devsy-backend)
 ;;; devsy-backend.el ends here
