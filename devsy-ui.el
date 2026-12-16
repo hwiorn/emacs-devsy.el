@@ -450,7 +450,9 @@ with the current workspace struct."
                                 (pcase view
                                   ('workspaces
                                    (let ((ws (devsy-backend-parse-workspaces bk stdout)))
-                                     (puthash bk (cons (float-time) ws) devsy-backend--workspace-cache)
+                                     (puthash (devsy-backend--cache-key bk)
+                                              (cons (float-time) ws)
+                                              devsy-backend--workspace-cache)
                                      ws))
                                   ('providers (devsy-backend-parse-providers bk stdout))
                                   ('contexts (devsy-backend-parse-contexts bk stdout))
@@ -625,15 +627,16 @@ Optional FORCE and REMOVE-VOLUMES pass `--force' and `--remove-volumes'."
               steps)
         (devsy-ui--set-mark id nil)))
     (when steps
-      (devsy-ui--redraw-marks)
-      (message "Running %d bulk action(s) in background..." (length steps))
-      (devsy-backend-run-async-chain
-       bk (nreverse steps) "*devsy-bulk*"
-       (lambda (_ok _out)
-         (when-let* ((buf (get-buffer devsy-ui-buffer-name)))
-           (with-current-buffer buf
-             (if noninteractive (devsy-ui-refresh) (devsy-ui-refresh-async))))
-         (message "Finished bulk action(s)"))))))
+      (let ((dash (current-buffer)))
+        (devsy-ui--redraw-marks)
+        (message "Running %d bulk action(s) in background..." (length steps))
+        (devsy-backend-run-async-chain
+         bk (nreverse steps) "*devsy-bulk*"
+         (lambda (_ok _out)
+           (when (buffer-live-p dash)
+             (with-current-buffer dash
+               (if noninteractive (devsy-ui-refresh) (devsy-ui-refresh-async))))
+           (message "Finished bulk action(s)")))))))
 
 ;;;; Primary Row Actions
 
@@ -1045,7 +1048,8 @@ Prompts the user to choose `abort', `rebase', or `branch' if behind > 0."
          (clean-snap (member "--cleanup-snapshot" args))
          (on-behind (progn
                       (devsy-ui--confirm-git-sync-clean ws strategy)
-                      (devsy-ui--resolve-git-behind ws strategy))))
+                      (devsy-ui--resolve-git-behind ws strategy)))
+         (dash (current-buffer)))
     (when (string-empty-p target)
       (user-error "Target provider cannot be empty"))
     (message "Migrating `%s' -> `%s' in background (non-blocking)..."
@@ -1057,29 +1061,32 @@ Prompts the user to choose `abort', `rebase', or `branch' if behind > 0."
      :callback
      (lambda (ok res)
        (if (not ok)
-           (message "Migration of `%s' -> `%s' failed; see *devsy-migrate:%s*"
-                    (devsy-workspace-id ws) target (devsy-workspace-id ws))
+           (message "Migration of `%s' -> `%s' failed; see *devsy-migrate:%s->%s*"
+                    (devsy-workspace-id ws) target (devsy-workspace-id ws) target)
          (let ((snap-id (plist-get res :snapshot-id))
                (used (plist-get res :strategy)))
            (message "Migrated `%s' -> `%s' via %s" (devsy-workspace-id ws) target used)
-           (when (yes-or-no-p
-                  (format "Clean up old workspace `%s' on `%s' (volumes=%s%s) and TRAMP cache? "
-                          (devsy-workspace-id ws)
-                          (devsy-workspace-provider ws)
-                          (if remove-vols "yes" "no")
-                          (if (and clean-snap snap-id)
-                              (format ", snapshot=%s" snap-id)
-                            "")))
-             (devsy-tramp-cleanup-workspace ws)
-             (devsy-backend-cleanup-workspace-async
-              ws remove-vols (and clean-snap snap-id)
-              (lambda (_ok2)
-                (when-let* ((buf (get-buffer devsy-ui-buffer-name)))
-                  (with-current-buffer buf (devsy-ui-refresh-async)))
-                (message "Cleaned up old workspace `%s' and residual artifacts"
-                         (devsy-workspace-id ws)))))
-           (when-let* ((buf (get-buffer devsy-ui-buffer-name)))
-             (with-current-buffer buf (devsy-ui-refresh-async)))))))))
+           (when (buffer-live-p dash)
+             (with-current-buffer dash (devsy-ui-refresh-async)))
+           (run-with-idle-timer
+            0.2 nil
+            (lambda ()
+              (when (yes-or-no-p
+                     (format "Clean up old workspace `%s' on `%s' (volumes=%s%s) and TRAMP cache? "
+                             (devsy-workspace-id ws)
+                             (devsy-workspace-provider ws)
+                             (if remove-vols "yes" "no")
+                             (if (and clean-snap snap-id)
+                                 (format ", snapshot=%s" snap-id)
+                               "")))
+                (devsy-tramp-cleanup-workspace ws)
+                (devsy-backend-cleanup-workspace-async
+                 ws remove-vols (and clean-snap snap-id)
+                 (lambda (_ok2)
+                   (when (buffer-live-p dash)
+                     (with-current-buffer dash (devsy-ui-refresh-async)))
+                   (message "Cleaned up old workspace `%s' and residual artifacts"
+                            (devsy-workspace-id ws)))))))))))))
 
 (transient-define-prefix devsy-migrate-transient ()
   "Migrate a workspace from Provider A to Provider B with sync & cleanup."
@@ -1113,7 +1120,8 @@ Prompts the user to choose `abort', `rebase', or `branch' if behind > 0."
          (clean-snap (member "--cleanup-snapshot" args))
          (on-behind (progn
                       (devsy-ui--confirm-git-sync-clean ws strategy)
-                      (devsy-ui--resolve-git-behind ws strategy))))
+                      (devsy-ui--resolve-git-behind ws strategy)))
+         (dash (current-buffer)))
     (message "Copying `%s' -> `%s' on `%s' in background..." src-id new-id target-prov)
     (devsy-backend-copy-workspace-async
      ws new-id
@@ -1124,9 +1132,9 @@ Prompts the user to choose `abort', `rebase', or `branch' if behind > 0."
      :callback
      (lambda (ok res)
        (if (not ok)
-           (message "Copy of `%s' failed; see *devsy-migrate:%s*" src-id src-id)
-         (when-let* ((buf (get-buffer devsy-ui-buffer-name)))
-           (with-current-buffer buf (devsy-ui-refresh-async)))
+           (message "Copy of `%s' failed; see *devsy-migrate:%s->%s*" src-id src-id target-prov)
+         (when (buffer-live-p dash)
+           (with-current-buffer dash (devsy-ui-refresh-async)))
          (message "Copied `%s' -> `%s' on `%s' via %s (source kept intact)"
                   src-id (plist-get res :target-id) target-prov (plist-get res :strategy)))))))
 

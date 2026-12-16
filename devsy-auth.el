@@ -28,11 +28,6 @@ providers using Emacs `auth-source' / `auth-source-pass'."
   :type 'boolean
   :group 'devsy)
 
-(defcustom devsy-auth-pass-prefixes '("" "ssh/" "servers/" "hosts/")
-  "Entry prefixes checked when falling back to `gopass'/`pass' outside server."
-  :type '(repeat string)
-  :group 'devsy)
-
 ;;;; auth-source Lookup
 
 (defun devsy-auth--candidate-hosts (host)
@@ -95,6 +90,9 @@ Returns the secret string or nil if not found."
    "HOST_PART=\"${PAIR#*@}\"\n"
    "HOST_PART=$(printf '%s' \"$HOST_PART\" | sed -E \"s/'s.*$//; s/:.*$//\")\n"
    "SHORT_HOST=\"${HOST_PART%%.*}\"\n"
+   "ESC_HOST=$(printf '%s' \"$HOST_PART\" | sed -E 's/[][.^$*+?(){}|\\\\]/\\\\&/g')\n"
+   "ESC_SHORT=$(printf '%s' \"$SHORT_HOST\" | sed -E 's/[][.^$*+?(){}|\\\\]/\\\\&/g')\n"
+   "ESC_USER=$(printf '%s' \"$USER_PART\" | sed -E 's/[][.^$*+?(){}|\\\\]/\\\\&/g')\n"
    "[ -z \"$HOST_PART\" ] && exit 1\n"
    "\n"
    "# 1. Query running Emacs server via emacsclient (full auth-source / auth-source-pass)\n"
@@ -107,7 +105,7 @@ Returns the secret string or nil if not found."
    "  fi\n"
    "fi\n"
    "\n"
-   "# 2. Fallback: recursive gopass / pass lookup matching auth-source-pass\n"
+   "# 2. Fallback: recursive gopass / pass lookup matching auth-source-pass (supports IPv4 & multi-label FQDNs)\n"
    "PASS_BIN=\"\"\n"
    "if command -v gopass >/dev/null 2>&1; then PASS_BIN=\"gopass\"\n"
    "elif command -v pass >/dev/null 2>&1; then PASS_BIN=\"pass\"; fi\n"
@@ -119,9 +117,15 @@ Returns the secret string or nil if not found."
    "    PDIR=\"${PASSWORD_STORE_DIR:-$HOME/.password-store}\"\n"
    "    ENTRIES=$(find \"$PDIR\" -type f -name '*.gpg' 2>/dev/null | sed \"s|^$PDIR/||; s|\\.gpg$||\")\n"
    "  fi\n"
-   "  MATCH=$(printf '%s\\n' \"$ENTRIES\" | grep -iE \"(^|/)${USER_PART}@${SHORT_HOST}(\\.[^:/]+)?(:ssh|:22)?$\" | head -n 1)\n"
+   "  MATCH=$(printf '%s\\n' \"$ENTRIES\" | grep -iE \"(^|/)${ESC_USER}@${ESC_HOST}(:ssh|:22)?$\" | head -n 1)\n"
    "  if [ -z \"$MATCH\" ]; then\n"
-   "    MATCH=$(printf '%s\\n' \"$ENTRIES\" | grep -iE \"(^|/)${SHORT_HOST}(\\.[^:/]+)?(:ssh|:22)?$\" | head -n 1)\n"
+   "    MATCH=$(printf '%s\\n' \"$ENTRIES\" | grep -iE \"(^|/)${ESC_HOST}(:ssh|:22)?$\" | head -n 1)\n"
+   "  fi\n"
+   "  if [ -z \"$MATCH\" ]; then\n"
+   "    MATCH=$(printf '%s\\n' \"$ENTRIES\" | grep -iE \"(^|/)${ESC_USER}@${ESC_SHORT}(\\.[^:/]+)*(:ssh|:22)?$\" | head -n 1)\n"
+   "  fi\n"
+   "  if [ -z \"$MATCH\" ]; then\n"
+   "    MATCH=$(printf '%s\\n' \"$ENTRIES\" | grep -iE \"(^|/)${ESC_SHORT}(\\.[^:/]+)*(:ssh|:22)?$\" | head -n 1)\n"
    "  fi\n"
    "  if [ -n \"$MATCH\" ]; then\n"
    "    if [ \"$PASS_BIN\" = \"gopass\" ]; then\n"
@@ -138,20 +142,23 @@ Returns the secret string or nil if not found."
    "exit 1\n"))
 
 (defun devsy-auth-ensure-askpass-script ()
-  "Ensure the `0700' `SSH_ASKPASS' helper script exists and is up to date."
-  (let* ((path (or devsy-auth--askpass-script-path
-                   (expand-file-name
-                    (format "devsy-ssh-askpass-%s.sh" (user-uid))
-                    temporary-file-directory)))
+  "Ensure the `0700' `SSH_ASKPASS' helper script exists in a private `#o700' dir."
+  (let* ((dir (expand-file-name
+               (format "devsy-auth-%s" (user-uid))
+               temporary-file-directory))
+         (path (expand-file-name "ssh-askpass.sh" dir))
          (expected (devsy-auth--askpass-script-content))
-         (current (when (file-exists-p path)
-                    (with-temp-buffer
-                      (insert-file-contents path)
-                      (buffer-string)))))
+         (current nil))
+    (unless (file-directory-p dir)
+      (make-directory dir t))
+    (set-file-modes dir #o700)
+    (when (file-exists-p path)
+      (setq current (with-temp-buffer (insert-file-contents path) (buffer-string))))
     (unless (equal current expected)
-      (with-temp-file path
-        (insert expected))
-      (set-file-modes path #o700))
+      (with-file-modes #o700
+        (with-temp-file path
+          (insert expected))))
+    (set-file-modes path #o700)
     (setq devsy-auth--askpass-script-path path)
     path))
 

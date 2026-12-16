@@ -188,8 +188,10 @@ Asks explicit confirmation before removing the old workspace and residuals."
 (defun devsy-cleanup-workspaces ()
   "Open `*devsy*' and flag all stopped workspaces for cleanup."
   (interactive)
-  (devsy)
-  (devsy-ui-flag-stopped-workspaces))
+  (let ((buf (devsy-ui--ensure-buffer)))
+    (pop-to-buffer buf)
+    (devsy-ui-refresh)
+    (devsy-ui-flag-stopped-workspaces)))
 
 ;;;###autoload
 (defun devsy-devcontainer ()

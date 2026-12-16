@@ -180,25 +180,33 @@
       (message "Deleted workspace `%s'" id))))
 
 (defun devsy-embark-migrate (id)
-  "Embark action: migrate workspace ID to another provider."
+  "Embark action: migrate workspace ID asynchronously to another provider."
   (interactive "sWorkspace: ")
   (let* ((ws (devsy-integrations--workspace-by-id id))
          (target (devsy-integrations-read-provider
                   (format "Migrate `%s' -> target provider: " id)
                   (devsy-workspace-backend ws))))
-    (devsy-backend-migrate-workspace ws target :strategy 'auto :source-action 'stop)
-    (message "Migrated `%s' -> `%s'" id target)))
+    (message "Migrating `%s' -> `%s' in background..." id target)
+    (devsy-backend-migrate-workspace-async
+     ws target :strategy 'auto
+     :callback (lambda (ok _res)
+                 (message (if ok "Migrated `%s' -> `%s'" "Migration of `%s' -> `%s' failed")
+                          id target)))))
 
 (defun devsy-embark-copy-workspace (id)
-  "Embark action: copy workspace ID to a new ID (keeping source intact)."
+  "Embark action: copy workspace ID asynchronously (keeping source intact)."
   (interactive "sWorkspace: ")
   (let* ((ws (devsy-integrations--workspace-by-id id))
          (target (devsy-integrations-read-provider
                   (format "Copy `%s' -> target provider: " id)
                   (devsy-workspace-backend ws)))
          (new-id (read-string "New workspace ID: " (format "%s-copy" id))))
-    (devsy-backend-copy-workspace ws new-id :target-provider target :strategy 'auto)
-    (message "Copied `%s' -> `%s' on `%s'" id new-id target)))
+    (message "Copying `%s' -> `%s' on `%s' in background..." id new-id target)
+    (devsy-backend-copy-workspace-async
+     ws new-id :target-provider target :strategy 'auto
+     :callback (lambda (ok _res)
+                 (message (if ok "Copied `%s' -> `%s' on `%s'" "Copy of `%s' -> `%s' on `%s' failed")
+                          id new-id target)))))
 
 (defun devsy-embark-use-provider (provider-name)
   "Embark action: switch active provider to PROVIDER-NAME."
@@ -239,7 +247,7 @@
     :narrow ?w
     :category devsy-workspace
     :items ,(lambda ()
-              (mapcar #'devsy-workspace-id (devsy-backend-list-workspaces nil t)))
+              (mapcar #'devsy-workspace-id (devsy-backend-list-workspaces-cached nil)))
     :action ,#'devsy-embark-open)
   "Consult buffer source for devsy/devpod workspaces.
 Add to `consult-buffer-sources' to jump to workspaces from `consult-buffer'.")

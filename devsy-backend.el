@@ -109,8 +109,14 @@ Prevents Emacs UI freezes when a remote provider or network hangs."
 
 ;;;; Internal Cache
 
-(defvar devsy-backend--workspace-cache (make-hash-table :test 'eq)
-  "Cache mapping backend symbol to `(TIMESTAMP . WORKSPACES)'.")
+(defvar devsy-backend--workspace-cache (make-hash-table :test 'equal)
+  "Cache mapping `(BACKEND CONTEXT PROVIDER)' to `(TIMESTAMP . WORKSPACES)'.")
+
+(defun devsy-backend--cache-key (backend)
+  "Return composite cache key isolating BACKEND, context, and provider."
+  (list (or backend (devsy-backend-active))
+        devsy-context-name
+        devsy-provider-name))
 
 (defun devsy-backend-clear-cache ()
   "Clear cached workspace listings."
@@ -403,27 +409,34 @@ CALLBACK receives `(EXIT-CODE STDOUT STDERR)'.  Never blocks the UI."
          (process-environment (devsy-auth-process-environment))
          (out-buf (generate-new-buffer " *devsy-async-out*"))
          (err-buf (generate-new-buffer " *devsy-async-err*")))
-    (make-process
-     :name (format "devsy-async-%s" backend)
-     :buffer out-buf
-     :stderr err-buf
-     :command (cons exe args)
-     :connection-type 'pipe
-     :noquery t
-     :sentinel
-     (lambda (proc _event)
-       (when (memq (process-status proc) '(exit signal))
-         (let ((code (process-exit-status proc))
-               (stdout (if (buffer-live-p out-buf)
-                           (with-current-buffer out-buf (buffer-string))
-                         ""))
-               (stderr (if (buffer-live-p err-buf)
-                           (with-current-buffer err-buf (buffer-string))
-                         "")))
-           (when (buffer-live-p out-buf) (kill-buffer out-buf))
-           (when (buffer-live-p err-buf) (kill-buffer err-buf))
-           (when callback
-             (funcall callback code stdout stderr))))))))
+    (condition-case err
+        (make-process
+         :name (format "devsy-async-%s" backend)
+         :buffer out-buf
+         :stderr err-buf
+         :command (cons exe args)
+         :connection-type 'pipe
+         :noquery t
+         :sentinel
+         (lambda (proc _event)
+           (when (memq (process-status proc) '(exit signal))
+             (let ((code (process-exit-status proc))
+                   (stdout (if (buffer-live-p out-buf)
+                               (with-current-buffer out-buf (buffer-string))
+                             ""))
+                   (stderr (if (buffer-live-p err-buf)
+                               (with-current-buffer err-buf (buffer-string))
+                             "")))
+               (when (buffer-live-p out-buf) (kill-buffer out-buf))
+               (when (buffer-live-p err-buf) (kill-buffer err-buf))
+               (when callback
+                 (funcall callback code stdout stderr))))))
+      (error
+       (when (buffer-live-p out-buf) (kill-buffer out-buf))
+       (when (buffer-live-p err-buf) (kill-buffer err-buf))
+       (when callback
+         (funcall callback -1 "" (error-message-string err)))
+       nil))))
 
 (defun devsy-backend-run-async (backend args &optional buffer-name callback)
   "Run BACKEND CLI asynchronously with ARGS in BUFFER-NAME.
@@ -591,33 +604,35 @@ after the process finishes."
 
 ;;;; High-Level Backend Queries & Actions
 
-(defvar devsy-backend--refreshing-backends (make-hash-table :test 'eq)
-  "Tracks in-flight background workspace refresh processes per backend.")
+(defvar devsy-backend--refreshing-backends (make-hash-table :test 'equal)
+  "Tracks in-flight background workspace refresh processes per cache key.")
 
 (defun devsy-backend-list-workspaces-cached (backend)
   "Return cached workspaces for BACKEND immediately without blocking.
 Triggers a background async refresh when cache is missing or expired."
   (let* ((bk (or backend (devsy-backend-active)))
-         (cached (gethash bk devsy-backend--workspace-cache))
+         (key (devsy-backend--cache-key bk))
+         (cached (gethash key devsy-backend--workspace-cache))
          (now (float-time))
          (fresh (and cached (< (- now (car cached)) devsy-cache-ttl))))
     (unless (or fresh
-                (gethash bk devsy-backend--refreshing-backends)
+                (gethash key devsy-backend--refreshing-backends)
                 (not (devsy-backend-available-p bk)))
-      (puthash bk t devsy-backend--refreshing-backends)
+      (puthash key t devsy-backend--refreshing-backends)
       (devsy-backend-run-async-capture
        bk (devsy-backend-build-args bk 'workspace-list)
        (lambda (code stdout _stderr)
-         (remhash bk devsy-backend--refreshing-backends)
+         (remhash key devsy-backend--refreshing-backends)
          (when (zerop code)
-           (puthash bk (cons (float-time)
-                             (devsy-backend-parse-workspaces bk stdout))
+           (puthash key (cons (float-time)
+                              (devsy-backend-parse-workspaces bk stdout))
                     devsy-backend--workspace-cache)))))
     (cdr cached)))
 
 (defun devsy-backend-list-workspaces-async (backend callback)
   "Fetch workspaces for BACKEND asynchronously and pass list to CALLBACK."
-  (let ((bk (or backend (devsy-backend-active))))
+  (let* ((bk (or backend (devsy-backend-active)))
+         (key (devsy-backend--cache-key bk)))
     (if (not (devsy-backend-available-p bk))
         (funcall callback nil)
       (devsy-backend-run-async-capture
@@ -626,14 +641,15 @@ Triggers a background async refresh when cache is missing or expired."
          (let ((items (when (zerop code)
                         (devsy-backend-parse-workspaces bk stdout))))
            (when (zerop code)
-             (puthash bk (cons (float-time) items) devsy-backend--workspace-cache))
+             (puthash key (cons (float-time) items) devsy-backend--workspace-cache))
            (funcall callback items)))))))
 
 (defun devsy-backend-list-workspaces (&optional backend use-cache)
   "List workspaces for BACKEND (defaults to `devsy-backend-active').
 When USE-CACHE is non-nil, return cached results within `devsy-cache-ttl'."
   (let* ((bk (or backend (devsy-backend-active)))
-         (cached (and use-cache (gethash bk devsy-backend--workspace-cache)))
+         (key (devsy-backend--cache-key bk))
+         (cached (and use-cache (gethash key devsy-backend--workspace-cache)))
          (now (float-time)))
     (if (and cached (< (- now (car cached)) devsy-cache-ttl))
         (cdr cached)
@@ -642,7 +658,7 @@ When USE-CACHE is non-nil, return cached results within `devsy-cache-ttl'."
         (let* ((args (devsy-backend-build-args bk 'workspace-list))
                (out (devsy-backend-run-sync bk args t))
                (items (devsy-backend-parse-workspaces bk out)))
-          (puthash bk (cons now items) devsy-backend--workspace-cache)
+          (puthash key (cons now items) devsy-backend--workspace-cache)
           items)))))
 
 (defun devsy-backend-list-providers (&optional backend)
@@ -912,39 +928,49 @@ Calls `(funcall ON-DONE OK LAST-STDOUT)' when finished."
                      (goto-char (point-max))
                      (insert (format "\n=== %s ===\n$ %s %s\n"
                                      label exe (mapconcat #'identity args " "))))))
-               (make-process
-                :name (format "devsy-step-%s" label)
-                :buffer cap-buf
-                :command (cons exe args)
-                :connection-type 'pipe
-                :noquery t
-                :filter
-                (lambda (proc chunk)
-                  (when (buffer-live-p (process-buffer proc))
-                    (with-current-buffer (process-buffer proc)
-                      (goto-char (point-max))
-                      (insert chunk)))
+               (condition-case err
+                   (make-process
+                    :name (format "devsy-step-%s" label)
+                    :buffer cap-buf
+                    :command (cons exe args)
+                    :connection-type 'pipe
+                    :noquery t
+                    :filter
+                    (lambda (proc chunk)
+                      (when (buffer-live-p (process-buffer proc))
+                        (with-current-buffer (process-buffer proc)
+                          (goto-char (point-max))
+                          (insert chunk)))
+                      (when (buffer-live-p buf)
+                        (with-current-buffer buf
+                          (let ((inhibit-read-only t))
+                            (goto-char (point-max))
+                            (insert chunk)))))
+                    :sentinel
+                    (lambda (proc _event)
+                      (when (memq (process-status proc) '(exit signal))
+                        (let ((code (process-exit-status proc))
+                              (out (if (buffer-live-p cap-buf)
+                                       (with-current-buffer cap-buf (buffer-string))
+                                     "")))
+                          (when (buffer-live-p cap-buf) (kill-buffer cap-buf))
+                          (if (or (zerop code) allow-fail)
+                              (run-next (cdr remaining) out)
+                            (when (buffer-live-p buf)
+                              (with-current-buffer buf
+                                (let ((inhibit-read-only t))
+                                  (goto-char (point-max))
+                                  (insert (format "\n[FAILED exit %d at step: %s]\n" code label)))))
+                            (when on-done (funcall on-done nil out)))))))
+                 (error
+                  (when (buffer-live-p cap-buf) (kill-buffer cap-buf))
                   (when (buffer-live-p buf)
                     (with-current-buffer buf
                       (let ((inhibit-read-only t))
                         (goto-char (point-max))
-                        (insert chunk)))))
-                :sentinel
-                (lambda (proc _event)
-                  (when (memq (process-status proc) '(exit signal))
-                    (let ((code (process-exit-status proc))
-                          (out (if (buffer-live-p cap-buf)
-                                   (with-current-buffer cap-buf (buffer-string))
-                                 "")))
-                      (when (buffer-live-p cap-buf) (kill-buffer cap-buf))
-                      (if (or (zerop code) allow-fail)
-                          (run-next (cdr remaining) out)
-                        (when (buffer-live-p buf)
-                          (with-current-buffer buf
-                            (let ((inhibit-read-only t))
-                              (goto-char (point-max))
-                              (insert (format "\n[FAILED exit %d at step: %s]\n" code label)))))
-                        (when on-done (funcall on-done nil out)))))))))))
+                        (insert (format "\n[SPAWN ERROR at step %s: %s]\n"
+                                        label (error-message-string err))))))
+                  (when on-done (funcall on-done nil ""))))))))
       (run-next steps ""))))
 
 (defun devsy-backend-cleanup-workspace-async (workspace &optional remove-volumes snapshot-id callback)
@@ -1003,13 +1029,13 @@ operations on the same workspace."
          (finish (lambda (ok res)
                    (devsy-backend--release-op ws-id)
                    (when callback (funcall callback ok res)))))
+    (when (and (memq strategy '(git-sync recreate)) (string-empty-p source))
+      (user-error "Workspace `%s' has no source for %s migration" ws-id strategy))
     (devsy-backend--acquire-op ws-id (format "migrate->%s" target-provider))
     (pop-to-buffer (get-buffer-create buf-name))
     (cond
      ;; 1. Git-sync async pipeline
      ((eq strategy 'git-sync)
-      (when (string-empty-p source)
-        (user-error "Workspace `%s' has no git source for git-sync" ws-id))
       (let* ((temp-branch (when (eq on-behind 'branch)
                             (format "migrate/%s-%s" ws-id (format-time-string "%Y%m%d-%H%M%S"))))
              (steps
@@ -1080,6 +1106,9 @@ operations on the same workspace."
             ((eq strategy 'snapshot)
              (message "Snapshot migration failed: no snapshot ID returned for `%s'" ws-id)
              (funcall finish nil nil))
+            ((string-empty-p source)
+             (message "Auto migration fallback failed: workspace `%s' has no source to recreate" ws-id)
+             (funcall finish nil nil))
             (t
              ;; Auto fallback to recreate on target-provider
              (devsy-backend-run-async-chain
@@ -1095,9 +1124,6 @@ operations on the same workspace."
                                :strategy 'recreate))))))))))
      ;; 3. Direct recreate async pipeline
      (t
-      (when (string-empty-p source)
-        (devsy-backend--release-op ws-id)
-        (user-error "Workspace `%s' has no source to recreate on `%s'" ws-id target-provider))
       (devsy-backend-run-async-chain
        bk (list (list :label (format "workspace up on %s" target-provider)
                       :args (devsy-backend-build-args
