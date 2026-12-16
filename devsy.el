@@ -1,0 +1,128 @@
+;;; devsy.el --- Emacs interface for devsy and devpod workspaces -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Tim Lee
+
+;; Author: Tim Lee <hwiorn@gmail.com>
+;; Maintainer: Tim Lee <hwiorn@gmail.com>
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "29.1"))
+;; Keywords: tools, processes, containers, tramp
+;; URL: https://github.com/hwiorn/emacs-devsy.el
+
+;; This file is not part of GNU Emacs.
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;;; Commentary:
+;; `emacs-devsy.el' provides a pure built-in Emacs interface for `devsy'
+;; (and legacy `devpod') devcontainer workspaces:
+;;
+;; - Multi-view dashboard (`M-x devsy') with a pinned top command bar
+;;   (auto-hidden when Transient is open), Workspaces/Providers/Contexts/
+;;   Snapshots views, and Dired-style multi-marking for bulk cleanup.
+;; - Seamless TRAMP integration: custom `/devsy:' and `/devpod:' methods,
+;;   transparent `tramp-rpc' (`/rpc:<ws>.devsy:') bridging with automatic
+;;   fallback, `/ssh:<ws>.devsy:' support, and dynamic host completion
+;;   for `devsy', `devpod', `ssh', and `rpc'.
+;; - Remote switching & A -> B workspace migration via devsy snapshots
+;;   (with recreate + source cleanup fallback).
+;; - Zero required external dependencies, with built-in optional support
+;;   for Evil, Consult, Embark, Marginalia, vterm, and eat.
+
+;;; Code:
+
+(require 'devsy-backend)
+(require 'devsy-tramp)
+(require 'devsy-ui)
+(require 'devsy-integrations)
+
+(defcustom devsy-auto-enable-tramp t
+  "When non-nil, register TRAMP methods and completions on package load."
+  :type 'boolean
+  :group 'devsy)
+
+(when devsy-auto-enable-tramp
+  (devsy-tramp-enable))
+
+;;;; Top-Level Interactive Commands
+
+;;;###autoload
+(defun devsy ()
+  "Open the `*devsy*' workspace dashboard."
+  (interactive)
+  (let ((buf (devsy-ui--ensure-buffer)))
+    (pop-to-buffer buf)
+    (devsy-ui-refresh)))
+
+;;;###autoload
+(defun devsy-open (&optional transport)
+  "Select a workspace and open its root directory via TRAMP.
+Optional TRANSPORT overrides `devsy-tramp-transport'."
+  (interactive)
+  (let ((ws (devsy-integrations-read-workspace "Open workspace: ")))
+    (devsy-tramp-open-dired ws transport)))
+
+;;;###autoload
+(defun devsy-open-rpc ()
+  "Select a workspace and open it via `tramp-rpc' (`/rpc:<ws>.<domain>:')."
+  (interactive)
+  (devsy-open 'rpc))
+
+;;;###autoload
+(defun devsy-open-ssh ()
+  "Select a workspace and open it via OpenSSH (`/ssh:<ws>.<domain>:')."
+  (interactive)
+  (devsy-open 'ssh))
+
+;;;###autoload
+(defun devsy-open-project ()
+  "Select a workspace and run `project-find-file' over TRAMP."
+  (interactive)
+  (let ((ws (devsy-integrations-read-workspace "Open project in workspace: ")))
+    (devsy-tramp-open-project ws)))
+
+;;;###autoload
+(defun devsy-shell ()
+  "Select a workspace and open an interactive shell inside it."
+  (interactive)
+  (let ((ws (devsy-integrations-read-workspace "Shell in workspace: ")))
+    (devsy-tramp-shell ws)))
+
+;;;###autoload
+(defun devsy-switch-provider ()
+  "Switch the active devsy/devpod provider."
+  (interactive)
+  (let ((prov (devsy-integrations-read-provider "Switch provider: ")))
+    (devsy-backend-use-provider prov)))
+
+;;;###autoload
+(defun devsy-switch-context ()
+  "Switch the active devsy/devpod context."
+  (interactive)
+  (devsy-ui-switch-context))
+
+;;;###autoload
+(defun devsy-migrate-workspace ()
+  "Migrate a workspace from its current provider to another provider (A -> B)."
+  (interactive)
+  (let* ((ws (devsy-integrations-read-workspace "Workspace to migrate: "))
+         (target (devsy-integrations-read-provider
+                  (format "Target provider for `%s': " (devsy-workspace-id ws))
+                  (devsy-workspace-backend ws)))
+         (source-action (intern (completing-read "After migration, source workspace: "
+                                                 '("stop" "delete" "keep") nil t nil nil "stop"))))
+    (devsy-backend-migrate-workspace ws target :strategy 'auto :source-action source-action)
+    (message "Migrated `%s' -> `%s'" (devsy-workspace-id ws) target)))
+
+;;;###autoload
+(defun devsy-cleanup-workspaces ()
+  "Open `*devsy*' and flag all stopped workspaces for cleanup."
+  (interactive)
+  (devsy)
+  (devsy-ui-flag-stopped-workspaces))
+
+(provide 'devsy)
+;;; devsy.el ends here

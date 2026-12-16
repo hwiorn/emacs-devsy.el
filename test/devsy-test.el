@@ -1,0 +1,256 @@
+;;; devsy-test.el --- ERT tests for emacs-devsy.el -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Tim Lee
+;; Author: Tim Lee <hwiorn@gmail.com>
+
+;;; Commentary:
+;; Unit and integration tests for devsy-backend, devsy-tramp, devsy-ui,
+;; devsy-integrations, and devsy entrypoints.
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'tramp)
+
+(add-to-list 'load-path (expand-file-name ".." (file-name-directory (or load-file-name buffer-file-name))))
+
+(require 'devsy)
+
+;;;; Fixtures
+
+(defconst devsy-test--devsy-workspaces-json
+  "[{\"id\":\"api-server\",\"status\":\"Running\",\"provider\":{\"name\":\"ssh-prod-a\"},\"source\":{\"gitRepository\":\"https://github.com/hwiorn/api\"},\"ide\":{\"name\":\"none\"},\"workspaceFolder\":\"/workspaces/api\",\"lastUsed\":\"2026-12-16T09:00:00Z\"},{\"id\":\"old-exp\",\"status\":\"Stopped\",\"provider\":{\"name\":\"ssh-prod-a\"},\"source\":{\"localFolder\":\"/Users/tim/src/old-exp\"},\"ide\":{\"name\":\"none\"},\"workspaceFolder\":\"/workspaces/old-exp\",\"lastUsed\":\"2026-12-01T09:00:00Z\"}]"
+  "Sample JSON output from `devsy workspace list --result-format json'.")
+
+(defconst devsy-test--devpod-workspaces-json
+  "[{\"id\":\"legacy-app\",\"provider\":{\"name\":\"docker\"},\"source\":{\"localFolder\":\"/Users/tim/src/legacy\"},\"ide\":{\"name\":\"none\"},\"lastUsed\":\"2026-11-20T09:00:00Z\"}]"
+  "Sample JSON output from `devpod list --output json'.")
+
+(defconst devsy-test--devsy-providers-json
+  "{\"ssh-prod-a\":{\"config\":{\"name\":\"ssh-prod-a\",\"source\":{\"raw\":\"devsy-org/devsy-provider-ssh\"}},\"state\":{\"initialized\":true},\"default\":true},\"ssh-gpu-b\":{\"config\":{\"name\":\"ssh-gpu-b\",\"source\":{\"raw\":\"devsy-org/devsy-provider-ssh\"}},\"state\":{\"initialized\":true},\"default\":false}}"
+  "Sample JSON output from `devsy provider list --result-format json'.")
+
+(defconst devsy-test--devsy-contexts-json
+  "[{\"name\":\"default\",\"default\":true},{\"name\":\"staging\",\"default\":false}]"
+  "Sample JSON output from `devsy context list --result-format json'.")
+
+(defconst devsy-test--devsy-snapshots-json
+  "[{\"id\":\"snap-001\",\"workspaceId\":\"api-server\",\"provider\":\"ssh-prod-a\",\"createdAt\":\"2026-12-16T08:00:00Z\",\"message\":\"pre-migrate\"}]"
+  "Sample JSON output from `devsy snapshot list --result-format json'.")
+
+;;;; Backend Parsing & Command Construction Tests
+
+(ert-deftest devsy-test-parse-devsy-workspaces ()
+  "Verify parsing of devsy JSON workspace list."
+  (let* ((workspaces (devsy-backend-parse-workspaces 'devsy devsy-test--devsy-workspaces-json))
+         (first (car workspaces))
+         (second (cadr workspaces)))
+    (should (= (length workspaces) 2))
+    (should (equal (devsy-workspace-id first) "api-server"))
+    (should (equal (devsy-workspace-status first) "Running"))
+    (should (equal (devsy-workspace-provider first) "ssh-prod-a"))
+    (should (equal (devsy-workspace-source first) "https://github.com/hwiorn/api"))
+    (should (equal (devsy-workspace-folder first) "/workspaces/api"))
+    (should (eq (devsy-workspace-backend first) 'devsy))
+    (should (equal (devsy-workspace-id second) "old-exp"))
+    (should (equal (devsy-workspace-status second) "Stopped"))))
+
+(ert-deftest devsy-test-parse-devpod-workspaces ()
+  "Verify parsing of legacy devpod JSON workspace list."
+  (let* ((workspaces (devsy-backend-parse-workspaces 'devpod devsy-test--devpod-workspaces-json))
+         (ws (car workspaces)))
+    (should (= (length workspaces) 1))
+    (should (equal (devsy-workspace-id ws) "legacy-app"))
+    (should (equal (devsy-workspace-provider ws) "docker"))
+    (should (equal (devsy-workspace-source ws) "/Users/tim/src/legacy"))
+    (should (eq (devsy-workspace-backend ws) 'devpod))))
+
+(ert-deftest devsy-test-parse-providers-contexts-snapshots ()
+  "Verify parsing of providers, contexts, and snapshots JSON."
+  (let ((providers (devsy-backend-parse-providers 'devsy devsy-test--devsy-providers-json))
+        (contexts (devsy-backend-parse-contexts 'devsy devsy-test--devsy-contexts-json))
+        (snapshots (devsy-backend-parse-snapshots 'devsy devsy-test--devsy-snapshots-json)))
+    (should (= (length providers) 2))
+    (should (cl-some (lambda (p) (and (equal (devsy-provider-name p) "ssh-prod-a")
+                                      (devsy-provider-default-p p)))
+                     providers))
+    (should (= (length contexts) 2))
+    (should (cl-some (lambda (c) (and (equal (devsy-context-name c) "default")
+                                      (devsy-context-default-p c)))
+                     contexts))
+    (should (= (length snapshots) 1))
+    (should (equal (devsy-snapshot-id (car snapshots)) "snap-001"))))
+
+(ert-deftest devsy-test-build-cli-args-devsy-vs-devpod ()
+  "Verify CLI command builders differ properly for devsy vs devpod."
+  (let ((devsy-context-name "prod")
+        (devsy-provider-name nil))
+    (should (equal (devsy-backend-build-args 'devsy 'workspace-list)
+                   '("--context" "prod" "workspace" "list" "--result-format" "json" "--no-status")))
+    (should (equal (devsy-backend-build-args 'devpod 'workspace-list)
+                   '("--context" "prod" "list" "--output" "json")))
+    (should (equal (devsy-backend-build-args 'devsy 'workspace-delete "old-exp" '(:force t :remove-volumes t))
+                   '("--context" "prod" "workspace" "delete" "old-exp" "--force" "--remove-volumes")))
+    (should (equal (devsy-backend-build-args 'devpod 'workspace-delete "legacy-app" '(:force t))
+                   '("--context" "prod" "delete" "legacy-app" "--force")))))
+
+;;;; TRAMP & RPC Bridge Tests
+
+(ert-deftest devsy-test-tramp-ssh-alias-and-path-building ()
+  "Verify TRAMP path resolution across auto, rpc, ssh, and method transports."
+  (let ((ws-devsy (make-devsy-workspace :id "api-server" :backend 'devsy :folder "/workspaces/api"))
+        (ws-devpod (make-devsy-workspace :id "legacy-app" :backend 'devpod :folder "/workspaces/legacy")))
+    ;; SSH host aliases
+    (should (equal (devsy-tramp-ssh-host ws-devsy) "api-server.devsy"))
+    (should (equal (devsy-tramp-ssh-host ws-devpod) "legacy-app.devpod"))
+    ;; Explicit transports
+    (should (equal (devsy-tramp-make-path ws-devsy nil 'ssh)
+                   "/ssh:api-server.devsy:/workspaces/api"))
+    (should (equal (devsy-tramp-make-path ws-devsy nil 'rpc)
+                   "/rpc:api-server.devsy:/workspaces/api"))
+    (should (equal (devsy-tramp-make-path ws-devsy nil 'method)
+                   "/devsy:api-server:/workspaces/api"))
+    (should (equal (devsy-tramp-make-path ws-devpod nil 'method)
+                   "/devpod:legacy-app:/workspaces/legacy"))
+    (should (equal (devsy-tramp-make-path ws-devpod "/app" 'rpc)
+                   "/rpc:legacy-app.devpod:/app"))
+    ;; Auto transport prefers rpc when tramp-rpc is available, else method
+    (cl-letf (((symbol-function 'devsy-tramp-rpc-available-p) (lambda () t)))
+      (should (equal (devsy-tramp-make-path ws-devsy nil 'auto)
+                     "/rpc:api-server.devsy:/workspaces/api")))
+    (cl-letf (((symbol-function 'devsy-tramp-rpc-available-p) (lambda () nil)))
+      (should (equal (devsy-tramp-make-path ws-devsy nil 'auto)
+                     "/devsy:api-server:/workspaces/api")))))
+
+(ert-deftest devsy-test-tramp-methods-and-completion-registration ()
+  "Verify custom TRAMP methods and completion functions for devsy, devpod, ssh, rpc."
+  (devsy-tramp-enable)
+  (should (assoc "devsy" tramp-methods))
+  (should (assoc "devpod" tramp-methods))
+  ;; Completion helpers return expected host candidates
+  (cl-letf (((symbol-function 'devsy-backend-list-workspaces)
+             (lambda (backend &optional _ignore)
+               (pcase backend
+                 ('devsy (devsy-backend-parse-workspaces 'devsy devsy-test--devsy-workspaces-json))
+                 ('devpod (devsy-backend-parse-workspaces 'devpod devsy-test--devpod-workspaces-json))))))
+    (should (equal (devsy-tramp--complete-devsy-workspaces)
+                   '((nil "api-server") (nil "old-exp"))))
+    (should (equal (devsy-tramp--complete-devpod-workspaces)
+                   '((nil "legacy-app"))))
+    (let ((ssh-hosts (devsy-tramp--complete-ssh-domain-hosts)))
+      (should (member '(nil "api-server.devsy") ssh-hosts))
+      (should (member '(nil "old-exp.devsy") ssh-hosts))
+      (should (member '(nil "legacy-app.devpod") ssh-hosts)))))
+
+(ert-deftest devsy-test-tramp-rpc-bridge-rewrite ()
+  "Verify /devsy: and /devpod: paths bridge cleanly to /rpc: when RPC is enabled."
+  (cl-letf (((symbol-function 'devsy-tramp-rpc-available-p) (lambda () t)))
+    (let ((devsy-tramp-bridge-to-rpc t))
+      (should (equal (devsy-tramp-resolve-path "/devsy:api-server:/workspaces/api")
+                     "/rpc:api-server.devsy:/workspaces/api"))
+      (should (equal (devsy-tramp-resolve-path "/devpod:legacy-app:/workspaces/legacy")
+                     "/rpc:legacy-app.devpod:/workspaces/legacy"))))
+  (cl-letf (((symbol-function 'devsy-tramp-rpc-available-p) (lambda () nil)))
+    (let ((devsy-tramp-bridge-to-rpc t))
+      (should (equal (devsy-tramp-resolve-path "/devsy:api-server:/workspaces/api")
+                     "/devsy:api-server:/workspaces/api")))))
+
+;;;; Remote Migration (A -> B) & Cleanup Tests
+
+(ert-deftest devsy-test-migrate-workspace-snapshot-and-recreate ()
+  "Verify A->B workspace migration uses snapshot on devsy and recreate fallback on devpod."
+  (let ((executed-commands '()))
+    (cl-letf (((symbol-function 'devsy-backend-run-sync)
+               (lambda (backend args &optional _allow-fail)
+                 (push (cons backend args) executed-commands)
+                 "{\"id\":\"snap-new\",\"status\":\"ok\"}")))
+      ;; devsy snapshot strategy
+      (let ((ws (make-devsy-workspace :id "api-server"
+                                      :backend 'devsy
+                                      :provider "ssh-prod-a"
+                                      :source "https://github.com/hwiorn/api")))
+        (devsy-backend-migrate-workspace ws "ssh-gpu-b"
+                                         :strategy 'snapshot
+                                         :source-action 'stop)
+        (let ((cmds (nreverse executed-commands)))
+          (should (cl-some (lambda (c) (member "snapshot" (cdr c))) cmds))
+          (should (cl-some (lambda (c) (and (member "restore" (cdr c))
+                                            (member "ssh-gpu-b" (cdr c))))
+                           cmds))
+          (should (cl-some (lambda (c) (and (member "stop" (cdr c))
+                                            (member "api-server" (cdr c))))
+                           cmds))))
+      ;; devpod recreate fallback
+      (setq executed-commands nil)
+      (let ((ws (make-devsy-workspace :id "legacy-app"
+                                      :backend 'devpod
+                                      :provider "docker"
+                                      :source "/Users/tim/src/legacy")))
+        (devsy-backend-migrate-workspace ws "ssh-gpu-b"
+                                         :strategy 'auto
+                                         :source-action 'delete)
+        (let ((cmds (nreverse executed-commands)))
+          (should (cl-some (lambda (c) (and (eq (car c) 'devpod)
+                                            (member "up" (cdr c))
+                                            (member "ssh-gpu-b" (cdr c))))
+                           cmds))
+          (should (cl-some (lambda (c) (and (eq (car c) 'devpod)
+                                            (member "delete" (cdr c))
+                                            (member "legacy-app" (cdr c))))
+                           cmds)))))))
+
+;;;; UI Dashboard, Command Bar & Marking Tests
+
+(ert-deftest devsy-test-ui-dashboard-and-command-bar-toggle ()
+  "Verify *devsy* dashboard rendering, marking, and command bar auto-hide with transient."
+  (cl-letf (((symbol-function 'devsy-backend-list-workspaces)
+             (lambda (&rest _)
+               (devsy-backend-parse-workspaces 'devsy devsy-test--devsy-workspaces-json)))
+            ((symbol-function 'devsy-backend-list-providers)
+             (lambda (&rest _)
+               (devsy-backend-parse-providers 'devsy devsy-test--devsy-providers-json)))
+            ((symbol-function 'devsy-backend-list-contexts)
+             (lambda (&rest _)
+               (devsy-backend-parse-contexts 'devsy devsy-test--devsy-contexts-json))))
+    (let ((buf (devsy-ui--ensure-buffer)))
+      (unwind-protect
+          (with-current-buffer buf
+            (devsy-ui-refresh)
+            ;; Header line is active and contains command bar when transient is NOT open
+            (let ((devsy-show-command-bar t)
+                  (devsy-ui--transient-open-p nil))
+              (devsy-ui--update-header-line)
+              (should (stringp header-line-format))
+              (should (string-match-p "Workspaces" header-line-format))
+              (should (string-match-p "\\?:Menu" header-line-format)))
+            ;; Command bar hides automatically when transient is open
+            (let ((devsy-show-command-bar t)
+                  (devsy-ui--transient-open-p t))
+              (devsy-ui--update-header-line)
+              (should (stringp header-line-format))
+              (should-not (string-match-p "\\?:Menu" header-line-format)))
+            ;; Marking & flagging stopped workspaces for cleanup
+            (devsy-ui-flag-stopped-workspaces)
+            (should (equal (devsy-ui--flagged-ids ?D) '("old-exp")))
+            (devsy-ui-unmark-all)
+            (should (null (devsy-ui--flagged-ids ?D))))
+        (when (buffer-live-p buf)
+          (kill-buffer buf))))))
+
+;;;; Completion Metadata (Consult / Embark / Marginalia) Tests
+
+(ert-deftest devsy-test-completion-metadata-category ()
+  "Verify completion table exposes devsy-workspace category and annotation function."
+  (let* ((workspaces (devsy-backend-parse-workspaces 'devsy devsy-test--devsy-workspaces-json))
+         (table (devsy-integrations--workspace-completion-table workspaces))
+         (meta (funcall table "" nil 'metadata)))
+    (should (eq (car meta) 'metadata))
+    (should (eq (alist-get 'category (cdr meta)) 'devsy-workspace))
+    (should (functionp (alist-get 'annotation-function (cdr meta))))
+    (let ((ann (funcall (alist-get 'annotation-function (cdr meta)) "api-server")))
+      (should (string-match-p "Running" ann))
+      (should (string-match-p "ssh-prod-a" ann)))))
+
+(provide 'devsy-test)
+;;; devsy-test.el ends here
