@@ -500,5 +500,19 @@
     (should (equal out "{\"ok\":true}"))
     (should (alist-get 'ok (devsy-backend--safe-json-parse out)))))
 
+(ert-deftest devsy-test-auth-source-lookup-and-askpass-env ()
+  "Verify `devsy-auth' looks up secrets via `auth-source' and sets `SSH_ASKPASS'."
+  (cl-letf (((symbol-function 'auth-source-search)
+             (lambda (&rest spec)
+               (when (equal (plist-get spec :host) "ralab03")
+                 (list (list :host "ralab03" :user "gglee"
+                             :secret (lambda () "s3cr3t")))))))
+    (should (equal (devsy-auth-lookup-password "ralab03.rapeech.intra" "gglee") "s3cr3t")))
+  (let* ((devsy-auth-use-askpass t)
+         (env (devsy-auth-process-environment '("PATH=/usr/bin"))))
+    (should (cl-some (lambda (e) (string-prefix-p "SSH_ASKPASS=" e)) env))
+    (should (member "SSH_ASKPASS_REQUIRE=force" env))
+    (should (file-executable-p (devsy-auth-ensure-askpass-script)))))
+
 (provide 'devsy-test)
 ;;; devsy-test.el ends here

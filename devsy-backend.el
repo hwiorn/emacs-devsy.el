@@ -15,6 +15,7 @@
 (require 'cl-lib)
 (require 'json)
 (require 'subr-x)
+(require 'devsy-auth)
 
 ;;;; Customization
 
@@ -352,6 +353,7 @@ Emacs freezes.  If ALLOW-FAIL is nil and the process fails or times out,
 signal a `user-error'."
   (let* ((exe (devsy-backend-executable backend))
          (limit (or timeout devsy-sync-timeout))
+         (process-environment (devsy-auth-process-environment))
          (out-buf (generate-new-buffer " *devsy-sync-out*"))
          (err-buf (generate-new-buffer " *devsy-sync-err*"))
          (timed-out nil)
@@ -398,6 +400,7 @@ signal a `user-error'."
   "Run BACKEND CLI asynchronously with ARGS and invoke CALLBACK.
 CALLBACK receives `(EXIT-CODE STDOUT STDERR)'.  Never blocks the UI."
   (let* ((exe (devsy-backend-executable backend))
+         (process-environment (devsy-auth-process-environment))
          (out-buf (generate-new-buffer " *devsy-async-out*"))
          (err-buf (generate-new-buffer " *devsy-async-err*")))
     (make-process
@@ -427,6 +430,7 @@ CALLBACK receives `(EXIT-CODE STDOUT STDERR)'.  Never blocks the UI."
 When CALLBACK is non-nil, invoke `(funcall CALLBACK exit-status buffer)'
 after the process finishes."
   (let* ((exe (devsy-backend-executable backend))
+         (process-environment (devsy-auth-process-environment))
          (buf (get-buffer-create (or buffer-name (format "*%s-output*" backend)))))
     (with-current-buffer buf
       (let ((inhibit-read-only t))

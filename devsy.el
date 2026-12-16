@@ -35,6 +35,7 @@
 
 ;;; Code:
 
+(require 'devsy-auth)
 (require 'devsy-backend)
 (require 'devsy-tramp)
 (require 'devsy-devcontainer)
