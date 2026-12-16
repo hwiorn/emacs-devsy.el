@@ -8,6 +8,7 @@
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, processes, containers, tramp
 ;; URL: https://github.com/hwiorn/emacs-devsy.el
+;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;; This file is not part of GNU Emacs.
 
@@ -36,6 +37,7 @@
 
 (require 'devsy-backend)
 (require 'devsy-tramp)
+(require 'devsy-devcontainer)
 (require 'devsy-ui)
 (require 'devsy-integrations)
 
@@ -123,6 +125,12 @@ Optional TRANSPORT overrides `devsy-tramp-transport'."
   (interactive)
   (devsy)
   (devsy-ui-flag-stopped-workspaces))
+
+;;;###autoload
+(defun devsy-devcontainer ()
+  "Open the `devcontainer.json' management Transient menu."
+  (interactive)
+  (call-interactively #'devsy-devcontainer-transient))
 
 (provide 'devsy)
 ;;; devsy.el ends here

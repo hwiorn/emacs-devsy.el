@@ -58,7 +58,7 @@
         (complete-with-action action (hash-table-keys by-name) string pred)))))
 
 (defun devsy-integrations-read-workspace (&optional prompt backend)
-  "Prompt for a workspace with `devsy-workspace' completion metadata."
+  "Prompt with PROMPT for a workspace on BACKEND with `devsy-workspace' metadata."
   (let* ((bk (or backend (devsy-backend-active)))
          (workspaces (devsy-backend-list-workspaces bk))
          (table (devsy-integrations--workspace-completion-table workspaces))
@@ -67,7 +67,7 @@
         (user-error "Workspace `%s' not found" choice))))
 
 (defun devsy-integrations-read-provider (&optional prompt backend)
-  "Prompt for a provider name with `devsy-provider' completion metadata."
+  "Prompt with PROMPT for a provider on BACKEND with `devsy-provider' metadata."
   (let* ((bk (or backend (devsy-backend-active)))
          (providers (devsy-backend-list-providers bk))
          (table (devsy-integrations--provider-completion-table providers)))
@@ -89,6 +89,9 @@
     "t" #'devsy-ui-open-shell
     "w" #'devsy-ui-copy-tramp-path
     "+" #'devsy-up-transient
+    "a" #'devsy-ui-add-provider
+    "c" #'devsy-ui-create-item
+    "D" #'devsy-devcontainer-transient
     "s" #'devsy-ui-stop-at-point
     "l" #'devsy-ui-logs-at-point
     "e" #'devsy-ui-exec-at-point
@@ -125,30 +128,37 @@
 
 (defun devsy-embark-open (id)
   "Embark action: open workspace ID via default TRAMP transport."
+  (interactive "sWorkspace: ")
   (devsy-tramp-open-dired (devsy-integrations--workspace-by-id id)))
 
 (defun devsy-embark-open-rpc (id)
   "Embark action: open workspace ID via `tramp-rpc'."
+  (interactive "sWorkspace: ")
   (devsy-tramp-open-dired (devsy-integrations--workspace-by-id id) 'rpc))
 
 (defun devsy-embark-open-ssh (id)
   "Embark action: open workspace ID via `/ssh:'."
+  (interactive "sWorkspace: ")
   (devsy-tramp-open-dired (devsy-integrations--workspace-by-id id) 'ssh))
 
 (defun devsy-embark-open-project (id)
   "Embark action: open workspace ID with `project-find-file'."
+  (interactive "sWorkspace: ")
   (devsy-tramp-open-project (devsy-integrations--workspace-by-id id)))
 
 (defun devsy-embark-shell (id)
   "Embark action: open shell in workspace ID."
+  (interactive "sWorkspace: ")
   (devsy-tramp-shell (devsy-integrations--workspace-by-id id)))
 
 (defun devsy-embark-copy-path (id)
   "Embark action: copy TRAMP path for workspace ID."
+  (interactive "sWorkspace: ")
   (devsy-tramp-copy-path (devsy-integrations--workspace-by-id id)))
 
 (defun devsy-embark-stop (id)
   "Embark action: stop workspace ID."
+  (interactive "sWorkspace: ")
   (let* ((ws (devsy-integrations--workspace-by-id id))
          (bk (devsy-workspace-backend ws)))
     (devsy-backend-run-async bk (devsy-backend-build-args bk 'workspace-stop id))
@@ -156,6 +166,7 @@
 
 (defun devsy-embark-delete (id)
   "Embark action: delete workspace ID after confirmation."
+  (interactive "sWorkspace: ")
   (when (yes-or-no-p (format "Delete workspace `%s'? " id))
     (let* ((ws (devsy-integrations--workspace-by-id id))
            (bk (devsy-workspace-backend ws)))
@@ -165,6 +176,7 @@
 
 (defun devsy-embark-migrate (id)
   "Embark action: migrate workspace ID to another provider."
+  (interactive "sWorkspace: ")
   (let* ((ws (devsy-integrations--workspace-by-id id))
          (target (devsy-integrations-read-provider
                   (format "Migrate `%s' -> target provider: " id)
@@ -174,6 +186,7 @@
 
 (defun devsy-embark-use-provider (provider-name)
   "Embark action: switch active provider to PROVIDER-NAME."
+  (interactive "sProvider: ")
   (devsy-backend-use-provider provider-name))
 
 (defvar-keymap devsy-embark-workspace-map
@@ -194,12 +207,16 @@
   "u" #'devsy-embark-use-provider)
 
 (defvar embark-keymap-alist)
+(defvar embark-general-map)
 (with-eval-after-load 'embark
+  (set-keymap-parent devsy-embark-workspace-map embark-general-map)
+  (set-keymap-parent devsy-embark-provider-map embark-general-map)
   (add-to-list 'embark-keymap-alist '(devsy-workspace . devsy-embark-workspace-map))
   (add-to-list 'embark-keymap-alist '(devsy-provider . devsy-embark-provider-map)))
 
 ;;;; Consult Integration (Zero-Dep, Optional)
 
+;;;###autoload
 (defvar devsy-consult-workspace-source
   `(:name "Devsy Workspaces"
     :narrow ?w

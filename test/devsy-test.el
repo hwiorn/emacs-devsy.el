@@ -252,5 +252,80 @@
       (should (string-match-p "Running" ann))
       (should (string-match-p "ssh-prod-a" ann)))))
 
+;;;; Regression & devcontainer.json Tests
+
+(ert-deftest devsy-test-embark-actions-are-interactive ()
+  "Verify all Embark action functions are interactive commands."
+  (dolist (fn '(devsy-embark-open
+                devsy-embark-open-rpc
+                devsy-embark-open-ssh
+                devsy-embark-open-project
+                devsy-embark-shell
+                devsy-embark-copy-path
+                devsy-embark-stop
+                devsy-embark-delete
+                devsy-embark-migrate
+                devsy-embark-use-provider))
+    (should (commandp fn))))
+
+(ert-deftest devsy-test-json-object-guard-and-provider-arg ()
+  "Verify non-array JSON returns nil and `devsy-provider-name' is forwarded."
+  (should (null (devsy-backend-parse-workspaces 'devsy "{\"error\":\"none\"}")))
+  (should (null (devsy-backend-parse-contexts 'devsy "{\"error\":\"none\"}")))
+  (should (null (devsy-backend-parse-snapshots 'devsy "{\"error\":\"none\"}")))
+  (let ((devsy-context-name nil)
+        (devsy-provider-name "ssh-prod-a"))
+    (should (member "--provider" (devsy-backend-build-args 'devsy 'workspace-list)))
+    (should (member "ssh-prod-a" (devsy-backend-build-args 'devsy 'workspace-list)))))
+
+(ert-deftest devsy-test-explicit-snapshot-strategy-errors-on-missing-id ()
+  "Verify explicit `snapshot' migration signals an error when no snapshot ID is returned."
+  (cl-letf (((symbol-function 'devsy-backend-run-sync)
+             (lambda (&rest _) "{}")))
+    (let ((ws (make-devsy-workspace :id "api-server" :backend 'devsy :source "https://example.com/repo")))
+      (should-error
+       (devsy-backend-migrate-workspace ws "ssh-gpu-b" :strategy 'snapshot)
+       :type 'user-error))))
+
+(ert-deftest devsy-test-execute-marked-preserves-marks-on-decline ()
+  "Verify declining deletion confirmation leaves marks intact."
+  (cl-letf (((symbol-function 'devsy-backend-list-workspaces)
+             (lambda (&rest _)
+               (devsy-backend-parse-workspaces 'devsy devsy-test--devsy-workspaces-json)))
+            ((symbol-function 'devsy-backend-list-providers) (lambda (&rest _) nil))
+            ((symbol-function 'devsy-backend-list-contexts) (lambda (&rest _) nil))
+            ((symbol-function 'yes-or-no-p) (lambda (&rest _) nil)))
+    (let ((buf (devsy-ui--ensure-buffer)))
+      (unwind-protect
+          (with-current-buffer buf
+            (devsy-ui-refresh)
+            (devsy-ui-flag-stopped-workspaces)
+            (should (equal (devsy-ui--flagged-ids ?D) '("old-exp")))
+            (devsy-ui-execute-marked)
+            (should (equal (devsy-ui--flagged-ids ?D) '("old-exp"))))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
+(ert-deftest devsy-test-devcontainer-json-management ()
+  "Verify init, JSONC reading, field edits, ports, env, and features on devcontainer.json."
+  (let ((tmp (make-temp-file "devsy-dc-" t)))
+    (unwind-protect
+        (let ((file (devsy-devcontainer-init tmp "my-svc" "mcr.microsoft.com/devcontainers/go:1")))
+          (should (file-exists-p file))
+          (should (equal (devsy-devcontainer-find-file tmp) file))
+          (devsy-devcontainer-set-field file 'remoteUser "dev")
+          (devsy-devcontainer-set-field file 'postCreateCommand "go mod download")
+          (devsy-devcontainer-add-port file 8080)
+          (devsy-devcontainer-add-env file "APP_ENV" "dev")
+          (devsy-devcontainer-add-feature file "ghcr.io/devcontainers/features/node:1")
+          (let ((cfg (devsy-devcontainer-read file)))
+            (should (equal (alist-get 'name cfg) "my-svc"))
+            (should (equal (alist-get 'remoteUser cfg) "dev"))
+            (should (equal (alist-get 'postCreateCommand cfg) "go mod download"))
+            (should (member 8080 (alist-get 'forwardPorts cfg)))
+            (should (equal (alist-get 'APP_ENV (alist-get 'remoteEnv cfg)) "dev"))
+            (should (assq (intern "ghcr.io/devcontainers/features/node:1")
+                          (alist-get 'features cfg)))))
+      (delete-directory tmp t))))
+
 (provide 'devsy-test)
 ;;; devsy-test.el ends here

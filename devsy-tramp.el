@@ -174,9 +174,13 @@ Also adds `<ws>.devsy' and `<ws>.devpod' completions to `ssh', `scp',
   (tramp-set-completion-function
    "devpod" '((devsy-tramp--complete-devpod-workspaces "")))
 
-  ;; 4. Append `.devsy' & `.devpod' domain completions to ssh/scp/sshx/rpc
-  (dolist (method '("ssh" "scp" "sshx" "rpc"))
+  ;; 4. Append `.devsy' & `.devpod' domain completions to ssh/scp/sshx (and rpc when loaded)
+  (dolist (method '("ssh" "scp" "sshx"))
     (devsy-tramp--append-completion-fn method #'devsy-tramp--complete-ssh-domain-hosts))
+  (if (devsy-tramp-rpc-available-p)
+      (devsy-tramp--append-completion-fn "rpc" #'devsy-tramp--complete-ssh-domain-hosts)
+    (with-eval-after-load 'tramp-rpc
+      (devsy-tramp--append-completion-fn "rpc" #'devsy-tramp--complete-ssh-domain-hosts)))
 
   (setq devsy-tramp--enabled t))
 
@@ -205,7 +209,8 @@ Also adds `<ws>.devsy' and `<ws>.devpod' completions to `ssh', `scp',
 (defvar eshell-buffer-name)
 
 (defun devsy-tramp-shell (workspace &optional transport)
-  "Open an interactive shell inside WORKSPACE using `devsy-tramp-shell-backend'."
+  "Open an interactive shell inside WORKSPACE using `devsy-tramp-shell-backend'.
+Optional TRANSPORT overrides `devsy-tramp-transport'."
   (let* ((default-directory (file-name-as-directory
                              (devsy-tramp-resolve-path
                               (devsy-tramp-make-path workspace nil transport))))
@@ -228,7 +233,7 @@ Also adds `<ws>.devsy' and `<ws>.devpod' completions to `ssh', `scp',
            (eshell))))))
 
 (defun devsy-tramp-copy-path (workspace &optional transport)
-  "Copy the resolved TRAMP path for WORKSPACE to the kill ring."
+  "Copy the resolved TRAMP path for WORKSPACE using TRANSPORT to the kill ring."
   (let ((path (devsy-tramp-resolve-path
                (devsy-tramp-make-path workspace nil transport))))
     (kill-new path)

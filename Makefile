@@ -1,5 +1,5 @@
 EMACS ?= emacs
-FILES = devsy-backend.el devsy-tramp.el devsy-ui.el devsy-integrations.el devsy.el
+FILES = devsy-backend.el devsy-tramp.el devsy-devcontainer.el devsy-ui.el devsy-integrations.el devsy.el
 
 .PHONY: all compile test clean
 

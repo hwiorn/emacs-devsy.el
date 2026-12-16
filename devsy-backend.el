@@ -161,7 +161,8 @@ include `--provider'."
 
 (defun devsy-backend-build-args (backend operation &rest params)
   "Build CLI argument list for BACKEND and OPERATION with PARAMS."
-  (let ((global (devsy-backend--global-args backend)))
+  (let* ((include-prov (memq operation '(workspace-list)))
+         (global (devsy-backend--global-args backend include-prov)))
     (append
      global
      (pcase (cons backend operation)
@@ -392,10 +393,15 @@ after the process finishes."
       (let ((id (alist-get 'id item)))
         (if (stringp id) (format "/workspaces/%s" id) "/workspaces"))))
 
+(defun devsy-backend--json-array-p (obj)
+  "Return non-nil if parsed JSON OBJ is a JSON array (not an object alist)."
+  (and (listp obj)
+       (not (and (consp (car obj)) (symbolp (caar obj))))))
+
 (defun devsy-backend-parse-workspaces (backend json-text)
   "Parse JSON-TEXT into a list of `devsy-workspace' structs for BACKEND."
   (let ((parsed (devsy-backend--safe-json-parse json-text)))
-    (when (listp parsed)
+    (when (devsy-backend--json-array-p parsed)
       (mapcar
        (lambda (item)
          (let* ((prov-obj (alist-get 'provider item))
@@ -461,7 +467,7 @@ after the process finishes."
 (defun devsy-backend-parse-contexts (backend json-text)
   "Parse JSON-TEXT into a list of `devsy-context' structs for BACKEND."
   (let ((parsed (devsy-backend--safe-json-parse json-text)))
-    (when (listp parsed)
+    (when (devsy-backend--json-array-p parsed)
       (mapcar
        (lambda (item)
          (make-devsy-context
@@ -474,7 +480,7 @@ after the process finishes."
 (defun devsy-backend-parse-snapshots (backend json-text)
   "Parse JSON-TEXT into a list of `devsy-snapshot' structs for BACKEND."
   (let ((parsed (devsy-backend--safe-json-parse json-text)))
-    (when (listp parsed)
+    (when (devsy-backend--json-array-p parsed)
       (mapcar
        (lambda (item)
          (make-devsy-snapshot
@@ -575,11 +581,14 @@ Optional NEW-ID overrides the workspace ID on TARGET-PROVIDER."
                            (or (alist-get 'id snap-obj)
                                (alist-get 'ref snap-obj)
                                (alist-get 'name snap-obj)))))
-        (when snap-id
-          (devsy-backend-run-sync
-           bk
-           (devsy-backend-build-args bk 'snapshot-restore snap-id target-provider new-id))
-          (setq migrated t))))
+        (if snap-id
+            (progn
+              (devsy-backend-run-sync
+               bk
+               (devsy-backend-build-args bk 'snapshot-restore snap-id target-provider new-id))
+              (setq migrated t))
+          (when (eq strategy 'snapshot)
+            (user-error "Snapshot creation for `%s' did not return a snapshot ID" ws-id)))))
     (unless migrated
       (when (string-empty-p source)
         (user-error "Workspace `%s' has no source to recreate on provider `%s'"

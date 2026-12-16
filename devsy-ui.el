@@ -19,16 +19,18 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'eieio)
 (require 'subr-x)
 (require 'tabulated-list)
 (require 'transient)
 (require 'devsy-backend)
 (require 'devsy-tramp)
+(require 'devsy-devcontainer)
 
 ;;;; Customization & Faces
 
 (defcustom devsy-show-command-bar t
-  "When non-nil, show a compact command bar in the `*devsy*' header-line.
+  "Non-nil means show a compact command bar in the `*devsy*' header-line.
 Automatically hidden while a Transient menu is open."
   :type 'boolean
   :group 'devsy)
@@ -461,13 +463,14 @@ Optional FORCE and REMOVE-VOLUMES pass `--force' and `--remove-volumes'."
           ('contexts
            (devsy-backend-run-sync bk (devsy-backend-build-args bk 'context-delete id)))
           ('snapshots
-           (devsy-backend-run-sync bk (devsy-backend-build-args bk 'snapshot-delete id))))))
+           (devsy-backend-run-sync bk (devsy-backend-build-args bk 'snapshot-delete id))))
+        (devsy-ui--set-mark id nil)))
     (when (and to-stop (eq devsy-ui--view 'workspaces)
                (yes-or-no-p (format "Stop %d workspace(s) (%s)? "
                                     (length to-stop) (string-join to-stop ", "))))
       (dolist (id to-stop)
-        (devsy-backend-run-sync bk (devsy-backend-build-args bk 'workspace-stop id))))
-    (setq devsy-ui--marks nil)
+        (devsy-backend-run-sync bk (devsy-backend-build-args bk 'workspace-stop id))
+        (devsy-ui--set-mark id nil)))
     (devsy-ui-refresh)))
 
 ;;;; Primary Row Actions
@@ -593,6 +596,33 @@ Optional FORCE and REMOVE-VOLUMES pass `--force' and `--remove-volumes'."
            (message "Snapshot created for `%s'" (devsy-workspace-id ws))
          (message "Snapshot failed (exit %d); see *devsy-output*" code))))
     (message "Creating snapshot for `%s'..." (devsy-workspace-id ws))))
+
+(defun devsy-ui-add-provider (source &optional name)
+  "Add a provider from SOURCE with optional NAME."
+  (interactive
+   (list (read-string "Provider source (e.g. docker, ssh, kubernetes, or URL): ")
+         (read-string "Provider alias name (optional): ")))
+  (let ((bk (devsy-backend-active)))
+    (devsy-backend-run-sync bk (devsy-backend-build-args bk 'provider-add source name))
+    (devsy-backend-clear-cache)
+    (when (derived-mode-p 'devsy-mode) (devsy-ui-refresh))
+    (message "Added provider `%s'" (if (string-empty-p (or name "")) source name))))
+
+(defun devsy-ui-create-item ()
+  "Create a context or snapshot depending on the active dashboard view."
+  (interactive)
+  (pcase devsy-ui--view
+    ('contexts
+     (let* ((bk (devsy-backend-active))
+            (name (read-string "New context name: ")))
+       (when (string-empty-p name)
+         (user-error "Context name cannot be empty"))
+       (devsy-backend-run-sync bk (devsy-backend-build-args bk 'context-create name))
+       (devsy-ui-refresh)
+       (message "Created context `%s'" name)))
+    ('snapshots (call-interactively #'devsy-ui-create-snapshot-at-point))
+    ('providers (call-interactively #'devsy-ui-add-provider))
+    (_ (call-interactively #'devsy-up-transient))))
 
 (defun devsy-ui-restore-snapshot-at-point ()
   "Restore the snapshot at point onto a chosen target provider."
@@ -767,6 +797,7 @@ Optional FORCE and REMOVE-VOLUMES pass `--force' and `--remove-volumes'."
     ("w" "Copy TRAMP path" devsy-ui-copy-tramp-path)]
    ["Lifecycle"
     ("+" "Create / Up..." devsy-up-transient)
+    ("D" "devcontainer.json..." devsy-devcontainer-transient)
     ("s" "Stop workspace" devsy-ui-stop-at-point)
     ("l" "Logs (follow)" devsy-ui-logs-at-point)
     ("e" "Exec command" devsy-ui-exec-at-point)
@@ -801,6 +832,9 @@ Optional FORCE and REMOVE-VOLUMES pass `--force' and `--remove-volumes'."
   "t" #'devsy-ui-open-shell
   "w" #'devsy-ui-copy-tramp-path
   "+" #'devsy-up-transient
+  "a" #'devsy-ui-add-provider
+  "c" #'devsy-ui-create-item
+  "D" #'devsy-devcontainer-transient
   "s" #'devsy-ui-stop-at-point
   "l" #'devsy-ui-logs-at-point
   "e" #'devsy-ui-exec-at-point

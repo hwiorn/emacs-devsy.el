@@ -19,6 +19,9 @@ Emacs interface for [devsy](https://devsy.sh) (and legacy [devpod](https://githu
 - **Remote Switching & A → B Migration**:
   - Switch active providers/contexts immediately (`P`, `C`).
   - Migrate workspaces from Provider A to Provider B (`M`) via `devsy snapshot create` + `restore --target-provider`, with automatic recreate + source cleanup fallback.
+- **`devcontainer.json` Management (`D` / `M-x devsy-devcontainer`)**:
+  - Locate, initialize, open, and edit `devcontainer.json` (`image`, `remoteUser`, `postCreateCommand`, `forwardPorts`, `remoteEnv`, `features`) with JSONC comment support and pretty-printed persistence.
+  - Apply OCI templates (`devsy template apply`) and check outdated features (`devsy feature outdated`).
 - **Optional Ecosystem Integrations** (auto-enabled when installed):
   - **Evil**: Native `normal` state keybindings in `*devsy*`.
   - **Consult**: `consult-devsy-workspaces` and `devsy-consult-workspace-source` for `consult-buffer-sources`.
@@ -56,7 +59,7 @@ Emacs interface for [devsy](https://devsy.sh) (and legacy [devpod](https://githu
 | `RET` / `o` | Open workspace Dired via TRAMP (`auto`) |
 | `r` / `h` | Open via `tramp-rpc` (`/rpc:`) / OpenSSH (`/ssh:`) |
 | `p` / `t` | Open via `project-find-file` / Shell (`vterm`/`eat`/`eshell`) |
-| `+` | Create / Up workspace (`transient`) |
+| `+` / `D` | Create / Up workspace / Manage `devcontainer.json` (`transient`) |
 | `s` / `l` / `e` / `i` | Stop / Logs / Exec / Describe JSON |
 | `M` / `S` | Migrate workspace (A → B) / Create snapshot |
 | `P` / `C` / `T` / `B` | Switch Provider / Context / TRAMP transport / Backend |
