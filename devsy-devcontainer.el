@@ -52,64 +52,66 @@ Checks `.devcontainer/devcontainer.json' and `.devcontainer.json' upward."
     out))
 
 (defun devsy-devcontainer-read (file)
-  "Parse `devcontainer.json' FILE into an alist."
+  "Parse `devcontainer.json' FILE into a hash-table preserving `{}' and `[]'."
   (unless (file-exists-p file)
     (user-error "File does not exist: %s" file))
   (with-temp-buffer
     (insert-file-contents file)
     (let* ((clean (devsy-devcontainer-strip-jsonc (buffer-string)))
            (parsed (json-parse-string clean
-                                      :object-type 'alist
-                                      :array-type 'list
-                                      :null-object nil
-                                      :false-object :json-false)))
-      (unless (listp parsed)
+                                      :object-type 'hash-table
+                                      :array-type 'array
+                                      :null-object :null
+                                      :false-object :false)))
+      (unless (hash-table-p parsed)
         (user-error "Invalid devcontainer.json structure in %s" file))
       parsed)))
 
-(defun devsy-devcontainer-write (file alist)
-  "Write ALIST as pretty-printed JSON to FILE, creating parent dirs if needed."
+(defun devsy-devcontainer-write (file data)
+  "Write hash-table DATA as pretty-printed JSON to FILE."
   (make-directory (file-name-directory file) t)
   (let ((json-encoding-pretty-print t)
         (json-encoding-default-indentation "  "))
     (with-temp-file file
-      (insert (json-encode alist))
+      (insert (json-encode data))
       (insert "\n")))
   file)
 
 (defun devsy-devcontainer-set-field (file key value)
-  "Set top-level KEY (symbol) to VALUE in `devcontainer.json' FILE."
-  (let ((data (devsy-devcontainer-read file)))
-    (setf (alist-get key data) value)
+  "Set top-level KEY (string or symbol) to VALUE in `devcontainer.json' FILE."
+  (let ((data (devsy-devcontainer-read file))
+        (k (if (symbolp key) (symbol-name key) key)))
+    (puthash k value data)
     (devsy-devcontainer-write file data)))
 
 (defun devsy-devcontainer-add-port (file port)
   "Add numeric PORT to `forwardPorts' in `devcontainer.json' FILE."
   (let* ((data (devsy-devcontainer-read file))
-         (ports (alist-get 'forwardPorts data))
+         (existing (gethash "forwardPorts" data))
+         (ports (if (vectorp existing) (append existing nil) nil))
          (num (if (stringp port) (string-to-number port) port)))
     (unless (> num 0)
       (user-error "Invalid port number: %S" port))
     (unless (member num ports)
-      (setf (alist-get 'forwardPorts data) (append ports (list num)))
+      (puthash "forwardPorts" (vconcat ports (list num)) data)
       (devsy-devcontainer-write file data))))
 
 (defun devsy-devcontainer-add-env (file name value)
   "Add or update NAME=VALUE in `remoteEnv' of `devcontainer.json' FILE."
   (let* ((data (devsy-devcontainer-read file))
-         (env (alist-get 'remoteEnv data))
-         (sym (intern name)))
-    (setf (alist-get sym env) value)
-    (setf (alist-get 'remoteEnv data) env)
+         (env (let ((cur (gethash "remoteEnv" data)))
+                (if (hash-table-p cur) cur (make-hash-table :test 'equal)))))
+    (puthash name value env)
+    (puthash "remoteEnv" env data)
     (devsy-devcontainer-write file data)))
 
 (defun devsy-devcontainer-add-feature (file feature-ref &optional options)
-  "Add devcontainer FEATURE-REF with optional OPTIONS alist to FILE."
+  "Add devcontainer FEATURE-REF with optional OPTIONS hash-table to FILE."
   (let* ((data (devsy-devcontainer-read file))
-         (features (alist-get 'features data))
-         (sym (intern feature-ref)))
-    (setf (alist-get sym features) (or options (make-hash-table)))
-    (setf (alist-get 'features data) features)
+         (features (let ((cur (gethash "features" data)))
+                     (if (hash-table-p cur) cur (make-hash-table :test 'equal)))))
+    (puthash feature-ref (or options (make-hash-table :test 'equal)) features)
+    (puthash "features" features data)
     (devsy-devcontainer-write file data)))
 
 ;;;; Interactive Commands
@@ -130,12 +132,13 @@ Checks `.devcontainer/devcontainer.json' and `.devcontainer.json' upward."
                       (file-name-nondirectory (directory-file-name default-directory)))
          (read-string "Base image: " "mcr.microsoft.com/devcontainers/base:ubuntu")))
   (let* ((file (devsy-devcontainer-default-path dir))
-         (cfg `((name . ,(or name "dev-workspace"))
-                (image . ,(or image "mcr.microsoft.com/devcontainers/base:ubuntu"))
-                (features . ,(make-hash-table))
-                (forwardPorts . ,(vector))
-                (remoteEnv . ,(make-hash-table))
-                (postCreateCommand . ""))))
+         (cfg (make-hash-table :test 'equal)))
+    (puthash "name" (or name "dev-workspace") cfg)
+    (puthash "image" (or image "mcr.microsoft.com/devcontainers/base:ubuntu") cfg)
+    (puthash "features" (make-hash-table :test 'equal) cfg)
+    (puthash "forwardPorts" (vector) cfg)
+    (puthash "remoteEnv" (make-hash-table :test 'equal) cfg)
+    (puthash "postCreateCommand" "" cfg)
     (devsy-devcontainer-write file cfg)
     (message "Created %s" file)
     file))
@@ -150,30 +153,30 @@ Checks `.devcontainer/devcontainer.json' and `.devcontainer.json' upward."
   "Set the `image' field in `devcontainer.json' to IMAGE."
   (interactive
    (let* ((file (devsy-devcontainer--require-file))
-          (cur (or (alist-get 'image (devsy-devcontainer-read file)) "")))
+          (cur (or (gethash "image" (devsy-devcontainer-read file)) "")))
      (list (read-string "Base image: " cur))))
   (let ((file (devsy-devcontainer--require-file)))
-    (devsy-devcontainer-set-field file 'image image)
+    (devsy-devcontainer-set-field file "image" image)
     (message "Updated image -> %s in %s" image file)))
 
 (defun devsy-devcontainer-edit-remote-user (user)
   "Set the `remoteUser' field in `devcontainer.json' to USER."
   (interactive
    (let* ((file (devsy-devcontainer--require-file))
-          (cur (or (alist-get 'remoteUser (devsy-devcontainer-read file)) "vscode")))
+          (cur (or (gethash "remoteUser" (devsy-devcontainer-read file)) "vscode")))
      (list (read-string "Remote user: " cur))))
   (let ((file (devsy-devcontainer--require-file)))
-    (devsy-devcontainer-set-field file 'remoteUser user)
+    (devsy-devcontainer-set-field file "remoteUser" user)
     (message "Updated remoteUser -> %s in %s" user file)))
 
 (defun devsy-devcontainer-edit-post-create (command)
   "Set `postCreateCommand' in `devcontainer.json' to COMMAND."
   (interactive
    (let* ((file (devsy-devcontainer--require-file))
-          (cur (or (alist-get 'postCreateCommand (devsy-devcontainer-read file)) "")))
+          (cur (or (gethash "postCreateCommand" (devsy-devcontainer-read file)) "")))
      (list (read-string "postCreateCommand: " (if (stringp cur) cur "")))))
   (let ((file (devsy-devcontainer--require-file)))
-    (devsy-devcontainer-set-field file 'postCreateCommand command)
+    (devsy-devcontainer-set-field file "postCreateCommand" command)
     (message "Updated postCreateCommand in %s" file)))
 
 (defun devsy-devcontainer-prompt-add-port (port)

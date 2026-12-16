@@ -306,25 +306,32 @@
         (when (buffer-live-p buf) (kill-buffer buf))))))
 
 (ert-deftest devsy-test-devcontainer-json-management ()
-  "Verify init, JSONC reading, field edits, ports, env, and features on devcontainer.json."
+  "Verify init, round-trip preservation of `{}' and `[]', and config edits."
   (let ((tmp (make-temp-file "devsy-dc-" t)))
     (unwind-protect
         (let ((file (devsy-devcontainer-init tmp "my-svc" "mcr.microsoft.com/devcontainers/go:1")))
           (should (file-exists-p file))
           (should (equal (devsy-devcontainer-find-file tmp) file))
+          ;; Round-trip edit must NOT corrupt empty {} or [] into null
           (devsy-devcontainer-set-field file 'remoteUser "dev")
+          (let ((raw (with-temp-buffer (insert-file-contents file) (buffer-string))))
+            (should-not (string-match-p ": null" raw)))
           (devsy-devcontainer-set-field file 'postCreateCommand "go mod download")
           (devsy-devcontainer-add-port file 8080)
           (devsy-devcontainer-add-env file "APP_ENV" "dev")
           (devsy-devcontainer-add-feature file "ghcr.io/devcontainers/features/node:1")
+          ;; Feature empty options object {} must remain {} (not null)
+          (let ((raw (with-temp-buffer (insert-file-contents file) (buffer-string))))
+            (should-not (string-match-p ": null" raw)))
           (let ((cfg (devsy-devcontainer-read file)))
-            (should (equal (alist-get 'name cfg) "my-svc"))
-            (should (equal (alist-get 'remoteUser cfg) "dev"))
-            (should (equal (alist-get 'postCreateCommand cfg) "go mod download"))
-            (should (member 8080 (alist-get 'forwardPorts cfg)))
-            (should (equal (alist-get 'APP_ENV (alist-get 'remoteEnv cfg)) "dev"))
-            (should (assq (intern "ghcr.io/devcontainers/features/node:1")
-                          (alist-get 'features cfg)))))
+            (should (equal (gethash "name" cfg) "my-svc"))
+            (should (equal (gethash "remoteUser" cfg) "dev"))
+            (should (equal (gethash "postCreateCommand" cfg) "go mod download"))
+            (should (member 8080 (append (gethash "forwardPorts" cfg) nil)))
+            (should (equal (gethash "APP_ENV" (gethash "remoteEnv" cfg)) "dev"))
+            (should (hash-table-p
+                     (gethash "ghcr.io/devcontainers/features/node:1"
+                              (gethash "features" cfg))))))
       (delete-directory tmp t))))
 
 (provide 'devsy-test)
